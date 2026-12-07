@@ -1,0 +1,93 @@
+# Runs on every release tag. Go has no package registry: this tag is the release. The workflow tests the module,
+# creates the GitHub Release with the notes from the release commit, and, once this repository is public, asks Go's
+# module proxy for the new version, so `go get` finds it at once and pkg.go.dev lists it. Go's checksum database keeps
+# the first copy of every version, so a tag is never moved: a bad version is retracted in go.mod and replaced by the
+# next final release, since once a final release exists Go reads retractions only from the newest one. A release
+# tagged while the repository is private reaches the proxy later: make the repository public, then re-run all jobs of
+# that run. After GitHub's 30 days for a re-run, the first `go get` of the version fetches it anyway.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test ./...
+
+  github-release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A re-run after the repository goes public finds the release already there.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$TAG already has a GitHub Release."
+            exit 0
+          fi
+          # The release commit's body is the version's section of CHANGELOG.md.
+          git log -1 --format=%b HEAD > notes.md
+          prerelease=()
+          case "$TAG" in *-rc.*) prerelease=(--prerelease) ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file notes.md \
+            "${prerelease[@]}"
+
+  visibility:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      public: ${{ steps.check.outputs.public }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Read when the job runs, not from the tag event, so a re-run after the repository goes public sees it. The
+        # assignment fails the step when the lookup fails; inside echo's arguments the failure would be ignored.
+        run: |
+          public=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.private | not')
+          echo "public=$public" >> "$GITHUB_OUTPUT"
+
+  proxy:
+    needs: [test, visibility]
+    if: needs.visibility.outputs.public == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ask Go's module proxy for the new version
+        env:
+          TAG: ${{ github.ref_name }}
+        # The module path is the one go.mod declares, which ends in /v2 from version 2 on. The proxy writes each
+        # capital letter in it as ! and the lower-case letter, and fetches a version from the repository the first
+        # time it is asked for it.
+        run: |
+          module=$(awk '/^module /{print $2}' go.mod | sed -E 's/([A-Z])/!\L\1/g')
+          curl --fail --silent --show-error --retry 5 --retry-all-errors "https://proxy.golang.org/$module/@v/$TAG.info"
