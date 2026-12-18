@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"os"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -33,6 +35,10 @@ type Client struct {
 	EmployeeMultiSource *EmployeeMultiSource
 	// JobMultiSource holds the functions of Multi-source Jobs Data.
 	JobMultiSource *JobMultiSource
+	// CompanyPost holds the functions of Company Posts.
+	CompanyPost *CompanyPost
+	// EmployeePost holds the functions of Employee Posts.
+	EmployeePost *EmployeePost
 	// DataRequests holds the functions of Bulk Collect requests, to get the files a bulk collect function started.
 	DataRequests *DataRequests
 	// AgenticSearch holds the functions of Agentic Search, which turns a prompt into a query of one of the datasets.
@@ -44,6 +50,7 @@ type Client struct {
 	header     func() http.Header
 	timeout    time.Duration
 	maxRetries int
+	logger     *slog.Logger
 }
 
 // Format prints the client's base URL and settings for every verb of the fmt package, and never its API key.
@@ -70,6 +77,7 @@ type settings struct {
 	httpClient *http.Client
 	timeout    *time.Duration
 	maxRetries *int
+	logger     *slog.Logger
 }
 
 type clientOption func(s *settings)
@@ -106,6 +114,17 @@ func WithBaseURL(baseURL string) Option {
 // *TransportError instead of being sent again.
 func WithHTTPClient(httpClient *http.Client) Option {
 	return clientOption(func(s *settings) { s.httpClient = httpClient })
+}
+
+// WithLogger sets the logger that receives one record at the Debug level for each attempt at a request. Its message is
+// a readable line, and its attributes are the parts of that line: method, path without the query string, attempt from
+// 1, status_code, correlation_id, the ID of the attempt's own answer from its x-correlation-id header, duration,
+// retry_in, the wait before the next attempt, and error, the text of a failure that got no response. An attribute that
+// does not apply is left out. A collect by profile URL or shorthand name shows <profile> in the path instead. A record
+// never holds the API key, the query string or a request or response body. Without this option, or with nil, nothing is
+// logged.
+func WithLogger(logger *slog.Logger) Option {
+	return clientOption(func(s *settings) { s.logger = logger })
 }
 
 // WithTimeout sets how long to wait at each step of a request before giving up: while connecting, for the response to
@@ -169,6 +188,7 @@ func NewClient(options ...Option) (*Client, error) {
 		header:     header.Clone,
 		timeout:    timeout,
 		maxRetries: maxRetries,
+		logger:     s.logger,
 	}
 	client.CompanyMultiSource = &CompanyMultiSource{
 		dataset: dataset[MultiSourceCompanyResponseModel, MultiSourceCompanyPreview, CompanyCollectParams]{
@@ -184,6 +204,10 @@ func NewClient(options ...Option) (*Client, error) {
 		dataset: dataset[MultiSourceJobResponseModel, MultiSourceJobPreview, JobCollectParams]{
 			client: client, path: "/cdapi/v2/job_multi_source",
 		},
+	}
+	client.CompanyPost = &CompanyPost{posts: newPostDataset[PostCompanyResponseModel](client, "/cdapi/v2/company_post")}
+	client.EmployeePost = &EmployeePost{
+		posts: newPostDataset[PostEmployeeResponseModel](client, "/cdapi/v2/employee_post"),
 	}
 	client.DataRequests = &DataRequests{client: client}
 	client.AgenticSearch = &AgenticSearch{client: client}
@@ -373,40 +397,122 @@ func (c *Client) send(ctx context.Context, call exchange, options []RequestOptio
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
+	line := newAttemptLine(call.method, target)
 	mayHaveRun := false
 	for attempts := 1; ; attempts++ {
 		if ctx.Err() != nil {
 			return nil, c.transportError(stopped(ctx, nil), attempts-1, !mayHaveRun)
 		}
+		line.attempt, line.started = attempts, time.Now()
 		answer, cannotHaveRun, err := c.attempt(ctx, call, target, timeout)
 		if written, failed := errors.AsType[*writeError](err); failed {
+			c.logAttempt(ctx, line, answer, nil, nil)
 			return nil, written.err
 		}
 		if err != nil {
 			mayHaveRun = mayHaveRun || !cannotHaveRun
 			if cannotHaveRun && ctx.Err() == nil && attempts <= maxRetries {
-				if err := wait(ctx, backoffDelay(attempts)); err != nil {
-					return nil, c.transportError(err, attempts, !mayHaveRun)
-				}
-				continue
-			}
-			return nil, c.transportError(stopped(ctx, err), attempts, !mayHaveRun)
-		}
-		answer.attempts = attempts
-		if answer.statusCode >= 200 && answer.statusCode < 300 {
-			return answer, nil
-		}
-		now := time.Now()
-		if attempts <= maxRetries {
-			if delay, retry := retryDelay(answer.statusCode, answer.header, attempts, now); retry {
+				delay := backoffDelay(attempts)
+				c.logAttempt(ctx, line, nil, err, &delay)
 				if err := wait(ctx, delay); err != nil {
 					return nil, c.transportError(err, attempts, !mayHaveRun)
 				}
 				continue
 			}
+			err = stopped(ctx, err)
+			c.logAttempt(ctx, line, nil, err, nil)
+			return nil, c.transportError(err, attempts, !mayHaveRun)
 		}
-		return nil, c.apiError(answer, now)
+		answer.attempts = attempts
+		if answer.statusCode >= 200 && answer.statusCode < 300 {
+			c.logAttempt(ctx, line, answer, nil, nil)
+			return answer, nil
+		}
+		now := time.Now()
+		var retryIn *time.Duration
+		if attempts <= maxRetries {
+			if delay, retry := retryDelay(answer.statusCode, answer.header, attempts, now); retry {
+				retryIn = &delay
+			}
+		}
+		c.logAttempt(ctx, line, answer, nil, retryIn)
+		if retryIn != nil {
+			if err := wait(ctx, *retryIn); err != nil {
+				return nil, c.transportError(err, attempts, !mayHaveRun)
+			}
+			continue
+		}
+		return nil, c.apiError(answer, now, call.path)
 	}
+}
+
+type attemptLine struct {
+	method  string
+	path    string
+	query   string
+	attempt int
+	started time.Time
+}
+
+func newAttemptLine(method, target string) attemptLine {
+	address, query, _ := strings.Cut(target, "?")
+	line := attemptLine{method: method, path: address, query: query}
+	if parsed, err := url.Parse(address); err == nil {
+		line.path = parsed.EscapedPath()
+	}
+	if prefix, record, found := strings.Cut(line.path, "/collect/"); found && !onlyDigits(record) {
+		line.path = prefix + "/collect/<profile>"
+	}
+	return line
+}
+
+func onlyDigits(text string) bool {
+	if text == "" {
+		return false
+	}
+	for _, character := range []byte(text) {
+		if character < '0' || character > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) logAttempt(ctx context.Context, line attemptLine, answer *reply, err error, retryIn *time.Duration) {
+	if c.logger == nil || !c.logger.Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	duration := time.Since(line.started)
+	attrs := []slog.Attr{
+		slog.String("method", line.method),
+		slog.String("path", line.path),
+		slog.Int("attempt", line.attempt),
+	}
+	var result, named string
+	if answer != nil {
+		result = fmt.Sprint(answer.statusCode)
+		attrs = append(attrs, slog.Int("status_code", answer.statusCode))
+		if correlationID := textHeader(answer.header, "x-correlation-id"); correlationID != nil {
+			named = ", correlation ID " + *correlationID
+			attrs = append(attrs, slog.String("correlation_id", *correlationID))
+		}
+	}
+	attrs = append(attrs, slog.Duration("duration", duration))
+	wait := ""
+	if retryIn != nil {
+		wait = fmt.Sprintf(", retrying in %v", retryIn.Round(time.Millisecond))
+		attrs = append(attrs, slog.Duration("retry_in", *retryIn))
+	}
+	if err != nil {
+		result = hideAPIKey(err.Error(), c.apiKey())
+		if line.query != "" {
+			result = strings.ReplaceAll(result, "?"+line.query, "")
+		}
+		attrs = append(attrs, slog.String("error", result))
+	}
+	message := fmt.Sprintf("%s %s: %s in %v, attempt %d%s%s", line.method, line.path, result,
+		duration.Round(time.Millisecond), line.attempt, named, wait)
+	c.logger.LogAttrs(ctx, slog.LevelDebug, message, attrs...)
 }
 
 func (c *Client) attempt(ctx context.Context, call exchange, target string, timeout time.Duration) (
@@ -450,7 +556,11 @@ func (c *Client) attempt(ctx context.Context, call exchange, target string, time
 		sink := &sinkWriter{sink: call.sink}
 		if _, err := io.Copy(sink, received); err != nil {
 			if sink.err != nil {
-				return nil, false, &writeError{sink.err}
+				return &reply{
+					statusCode: response.StatusCode,
+					reason:     reasonPhrase(response.Status, response.StatusCode),
+					header:     response.Header,
+				}, false, &writeError{sink.err}
 			}
 			if errors.Is(context.Cause(attemptCtx), noAnswer) {
 				err = timeoutError(noAnswer, err)
@@ -495,16 +605,20 @@ func (c *Client) transportError(err error, attempts int, unsent bool) *Transport
 	return &TransportError{Message: hideAPIKey(err.Error(), c.apiKey()), Attempts: attempts, Err: err, unsent: unsent}
 }
 
-func (c *Client) apiError(answer *reply, now time.Time) error {
+func (c *Client) apiError(answer *reply, now time.Time, path string) error {
 	message := serverMessage(answer.body, answer.reason, answer.statusCode)
+	wait := retryAfter(answer.header, now)
+	hint := errorHint(answer.statusCode, wait, path)
 	base := APIError{
-		StatusCode: answer.statusCode,
-		Message:    message,
-		Body:       answer.body,
-		Header:     answer.header,
-		Attempts:   answer.attempts,
-		RetryAfter: retryAfter(answer.header, now),
-		text:       hideAPIKey(fmt.Sprintf("coresignal: %d %s", answer.statusCode, message), c.apiKey()),
+		StatusCode:    answer.statusCode,
+		Message:       message,
+		Body:          answer.body,
+		Header:        answer.header,
+		Attempts:      answer.attempts,
+		RetryAfter:    wait,
+		Hint:          hint,
+		CorrelationID: textHeader(answer.header, "x-correlation-id"),
+		text:          hideAPIKey(errorText(answer.statusCode, message, hint), c.apiKey()),
 	}
 	switch answer.statusCode {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
@@ -556,5 +670,6 @@ func request[T any](ctx context.Context, c *Client, call exchange, options []Req
 		TotalPages:       intHeader(answer.header, "x-total-pages"),
 		NextPageAfter:    cursorHeader(answer.header, "x-next-page-after"),
 		SnapshotToken:    textHeader(answer.header, "x-snapshot-token"),
+		CorrelationID:    textHeader(answer.header, "x-correlation-id"),
 	}, nil
 }

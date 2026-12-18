@@ -684,8 +684,9 @@ func TestPrintingAClientNeverShowsTheAPIKey(t *testing.T) {
 func TestPrintingAnEndpointGroupNeverShowsTheAPIKey(t *testing.T) {
 	client, _ := scriptedClient(t, nil)
 	groups := []any{client.CompanyMultiSource, *client.CompanyMultiSource, client.EmployeeMultiSource,
-		*client.EmployeeMultiSource, client.JobMultiSource, *client.JobMultiSource, client.DataRequests,
-		*client.DataRequests, client.AgenticSearch, *client.AgenticSearch}
+		*client.EmployeeMultiSource, client.JobMultiSource, *client.JobMultiSource, client.CompanyPost,
+		*client.CompanyPost, client.EmployeePost, *client.EmployeePost, client.DataRequests, *client.DataRequests,
+		client.AgenticSearch, *client.AgenticSearch}
 
 	for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q", "%t", "%x", "%d"} {
 		for _, group := range groups {
@@ -1006,6 +1007,7 @@ func TestASuccessKeepsTheBodyAndTheFactsOfItsHeaders(t *testing.T) {
 			"X-Total-Pages":       {"3"},
 			"X-Next-Page-After":   {"cursor-1"},
 			"X-Snapshot-Token":    {"snapshot-1"},
+			"X-Correlation-Id":    {"correlation-1"},
 			"X-Example-Header":    {"Example value"},
 		}, body),
 	})
@@ -1021,7 +1023,8 @@ func TestASuccessKeepsTheBodyAndTheFactsOfItsHeaders(t *testing.T) {
 		t.Fatalf("got %+v", response)
 	}
 	if *response.CreditsRemaining != 990 || *response.CreditsCharged != 1 || *response.TotalResults != 2500 ||
-		*response.TotalPages != 3 || *response.NextPageAfter != "cursor-1" || *response.SnapshotToken != "snapshot-1" {
+		*response.TotalPages != 3 || *response.NextPageAfter != "cursor-1" || *response.SnapshotToken != "snapshot-1" ||
+		deref(response.CorrelationID) != "correlation-1" {
 		t.Fatalf("got the header facts %+v", response)
 	}
 }
@@ -1037,7 +1040,8 @@ func TestHeadersTheAPIDidNotSendGiveNil(t *testing.T) {
 		t.Fatal(err)
 	}
 	if response.CreditsRemaining != nil || response.CreditsCharged != nil || response.TotalResults != nil ||
-		response.TotalPages != nil || response.NextPageAfter != nil || response.SnapshotToken != nil {
+		response.TotalPages != nil || response.NextPageAfter != nil || response.SnapshotToken != nil ||
+		response.CorrelationID != nil {
 		t.Fatalf("got %+v, want nil for every header fact", response)
 	}
 }
@@ -1074,13 +1078,14 @@ func TestEachErrorStatusGivesItsError(t *testing.T) {
 	}
 	for _, test := range cases {
 		client, _ := scriptedClient(t, []func(*http.Request) (*http.Response, error){
-			status(test.code, nil, `{"detail": "Example message"}`),
+			status(test.code, http.Header{"X-Correlation-Id": {"correlation-1"}}, `{"detail": "Example message"}`),
 		}, WithMaxRetries(0))
 
 		_, err := collectOne(client)
 
 		apiError, ok := errors.AsType[*APIError](err)
-		if !test.match(err) || !ok || apiError.StatusCode != test.code || apiError.Message != "Example message" {
+		if !test.match(err) || !ok || apiError.StatusCode != test.code || apiError.Message != "Example message" ||
+			deref(apiError.CorrelationID) != "correlation-1" {
 			t.Fatalf("got %T %v for %d", err, err, test.code)
 		}
 	}
@@ -1096,10 +1101,17 @@ func isExactlyAPIError(err error) bool {
 	return ok
 }
 
+const wantCreditsHint = "Discuss your credit needs with your account manager or explore available plans in the " +
+	"self-service platform."
+
 func TestAnErrorKeepsTheFactsOfTheResponse(t *testing.T) {
 	body := `{"detail": "Insufficient credits"}`
 	client, _ := scriptedClient(t, []func(*http.Request) (*http.Response, error){
-		status(http.StatusPaymentRequired, http.Header{"X-Credits-Remaining": {"0"}, "Retry-After": {"5"}}, body),
+		status(http.StatusPaymentRequired, http.Header{
+			"X-Credits-Remaining": {"0"},
+			"Retry-After":         {"5"},
+			"X-Correlation-Id":    {"correlation-1"},
+		}, body),
 	})
 
 	_, err := collectOne(client)
@@ -1107,7 +1119,36 @@ func TestAnErrorKeepsTheFactsOfTheResponse(t *testing.T) {
 	payment, ok := errors.AsType[*PaymentRequiredError](err)
 	if !ok || payment.Message != "Insufficient credits" || string(payment.Body) != body ||
 		payment.Header.Get("x-credits-remaining") != "0" || payment.Attempts != 1 ||
-		*payment.RetryAfter != 5*time.Second || payment.Error() != "coresignal: 402 Insufficient credits" {
+		*payment.RetryAfter != 5*time.Second || payment.Hint != wantCreditsHint ||
+		deref(payment.CorrelationID) != "correlation-1" ||
+		payment.Error() != "coresignal: 402 Insufficient credits. Hint: "+wantCreditsHint {
+		t.Fatalf("got %#v", err)
+	}
+}
+
+func TestAnErrorWithoutACorrelationIDHeaderHasNone(t *testing.T) {
+	client, _ := scriptedClient(t, []func(*http.Request) (*http.Response, error){
+		status(http.StatusUnauthorized, nil, `{"message": "Example message"}`),
+	})
+
+	_, err := collectOne(client)
+
+	if apiError, ok := errors.AsType[*APIError](err); !ok || apiError.CorrelationID != nil {
+		t.Fatalf("got %#v, want an API error without a correlation ID", err)
+	}
+}
+
+func TestABulkCollectShortOfCreditsHintsToCollectFewerRecords(t *testing.T) {
+	client, _ := scriptedClient(t, []func(*http.Request) (*http.Response, error){
+		status(http.StatusPaymentRequired, nil, `{"detail": "Not enough credits"}`),
+	})
+
+	_, err := client.DataRequests.Files(context.Background(), "433869ec-0a98-4dcd-9b13-db4df58260f5")
+
+	payment, ok := errors.AsType[*PaymentRequiredError](err)
+	want := "Collect fewer records, with Limit or fewer IDs, or discuss your credit needs with your account manager or " +
+		"explore available plans in the self-service platform."
+	if !ok || payment.Hint != want {
 		t.Fatalf("got %#v", err)
 	}
 }

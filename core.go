@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -30,7 +31,43 @@ const (
 	maxBackoffDoublings = 10
 	maxIdleConnections  = 100
 	hiddenAPIKey        = "[API key]"
+	bulkCollectPath     = "/v2/data_requests/"
+	rateLimitHint       = "The API limits requests per second per API key."
+	bulkCollectHint     = "Collect fewer records, with Limit or fewer IDs, or discuss your credit needs with your " +
+		"account manager or explore available plans in the self-service platform."
+	agenticSearchHint = "Add more credits to continue."
+	creditsHint       = "Discuss your credit needs with your account manager or explore available plans in the " +
+		"self-service platform."
 )
+
+var hintsByStatus = map[int]string{
+	http.StatusUnauthorized:    "Check that the API key passed to the client, or in " + apiKeyEnvVar + ", is valid.",
+	http.StatusPaymentRequired: creditsHint,
+	http.StatusForbidden:       "This API key cannot use this service. Check that you use the right team's API key.",
+}
+
+func errorHint(statusCode int, wait *time.Duration, path string) string {
+	switch {
+	case statusCode == http.StatusTooManyRequests:
+		return rateLimitHint + " " + waitAdvice(wait)
+	case statusCode == http.StatusPaymentRequired && strings.Contains(path, bulkCollectPath):
+		return bulkCollectHint
+	case statusCode == http.StatusPaymentRequired && strings.Contains(path, agenticSearchPath+"/"):
+		return agenticSearchHint
+	}
+	return hintsByStatus[statusCode]
+}
+
+func waitAdvice(wait *time.Duration) string {
+	if wait == nil || *wait <= 0 {
+		return "Wait and retry later."
+	}
+	seconds := int64(math.Ceil(wait.Seconds()))
+	if seconds == 1 {
+		return "Wait 1 second and retry."
+	}
+	return fmt.Sprintf("Wait %d seconds and retry.", seconds)
+}
 
 var (
 	messageKeys   = []string{"detail", "message", "Error", "error"}
@@ -435,9 +472,12 @@ func retryAfter(header http.Header, now time.Time) *time.Duration {
 	return &delay
 }
 
+var jitter = rand.Float64
+
 func backoffDelay(attempts int) time.Duration {
 	doublings := min(attempts-1, maxBackoffDoublings)
-	return min(firstRetryDelay<<doublings, maxRetryDelay)
+	delay := min(firstRetryDelay<<doublings, maxRetryDelay)
+	return time.Duration(float64(delay) * (0.5 + jitter()/2))
 }
 
 func retryDelay(statusCode int, header http.Header, attempts int, now time.Time) (time.Duration, bool) {

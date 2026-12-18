@@ -35,4 +35,7 @@ type Response[T any] struct {
 	NextPageAfter *string
 	// SnapshotToken is the token that keeps paging on the same snapshot of results.
 	SnapshotToken *string
+	// CorrelationID is the ID of this request, from the x-correlation-id header, or nil when the API did not send it.
+	// Include it when you contact support about this call.
+	CorrelationID *string
 }

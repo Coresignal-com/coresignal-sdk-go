@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -251,6 +252,42 @@ func TestGetQueryByNLQueryTakesTheFirstSortFieldOrScore(t *testing.T) {
 			!sameJSON(t, search.body, `{"query": `+agenticQuery+`, "sort": ["`+want+`"]}`) {
 			t.Fatalf("the sort %s gave %+v, and the search %s", generatedSort, result, search.body)
 		}
+	}
+}
+
+func TestGetQueryByNLQueryReturnsAQueryTheSDKRefusesToSearchWithTheRefusalAsTheSearchError(t *testing.T) {
+	generated := `{"entity": "company", "query": {"query": {"query": {"match_all": {}}}, "sort": ["_score"]}}`
+	client, requests := agenticClient(t, okBody(generated), okBody("[]"))
+
+	result, err := client.AgenticSearch.GetQueryByNLQuery(context.Background(), agenticPrompt, companyQuery(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.TotalResults != nil || !errors.Is(result.SearchError, ErrInvalidArgument) || len(*requests) != 1 ||
+		!sameJSON(t, queryJSON(t, result.Query), `{"query": {"match_all": {}}}`) {
+		t.Fatalf("got %+v after %d requests, want the query and an invalid argument after one", result, len(*requests))
+	}
+}
+
+func TestGetQueryByNLQueryReturnsAQueryOverTheLengthLimitWithTheRefusalAsTheSearchError(t *testing.T) {
+	ids := make([]string, 2_000)
+	for index := range ids {
+		ids[index] = strconv.Itoa(1_000_000 + index)
+	}
+	generated := `{"entity": "company", "query": {"query": {"terms": {"id": [` + strings.Join(ids, ",") +
+		`]}}, "sort": ["_score"]}}`
+	client, requests := agenticClient(t, okBody(generated), okBody("[]"))
+
+	result, err := client.AgenticSearch.GetQueryByNLQuery(context.Background(), agenticPrompt, companyQuery(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.TotalResults != nil || !errors.Is(result.SearchError, ErrInvalidArgument) || len(*requests) != 1 ||
+		!strings.Contains(result.SearchError.Error(), "over 15,000") {
+		t.Fatalf("got %+v after %d requests, want an invalid argument that names the limit after one", result,
+			len(*requests))
 	}
 }
 

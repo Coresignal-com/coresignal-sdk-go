@@ -4,6 +4,80 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.2.0 - 2026-12-18
+
+### Added
+
+- `CorrelationID` on `Response` and on `APIError`, so on every status error: the ID of the request, from the
+  `x-correlation-id` header, to include when you contact support about a call. It is `nil` when the API did not send
+  the header. The debug record of each attempt names that attempt's correlation ID too, in its message and as
+  `correlation_id`.
+- `Client.CompanyPost` and `Client.EmployeePost` for Posts: `Collect`, `SearchESDSL`, `SearchFilter`, their `Iter`
+  versions and `CollectMany`, with types for the posts and their filters, such as `PostCompanyResponseModel` and
+  `PostCompanyFilters`. The searches return post IDs as strings, as the API sends them, and `Collect` and `CollectMany`
+  take a post ID as a string of digits. `CollectMany` takes a `*PostCollectManyParams`. The schemas both posts groups
+  use get the name of their group in front, such as `PostCompanyCommentItem` and `PostEmployeeCommentItem`. A Posts
+  filter does not take `Null`. Every field of the filter types carries the API's description of that filter.
+- `IterBulkCollectIDs` and `IterBulkCollectESDSL` on every dataset do a Bulk Collect in one call: they start the
+  request, wait for its files, download each file to a temporary file and give the records one by one in a range loop,
+  each as a `BulkRecord` with the typed `Data` and the whole `Body`. Each ID is collected once, and more than 10,000 IDs
+  are sent as several requests of up to 10,000, one after another, each charged when it starts. When nothing matched,
+  their error matches the new `ErrNoRecords` with `errors.Is` and wraps the API's `*NotFoundError`, so `errors.As` with
+  `*NotFoundError` still matches it; any other 404, such as a file that is not found, stays a plain `*NotFoundError`.
+- `WithLogger` takes a `*slog.Logger`, which gets one record at the `Debug` level for each attempt at a request: a
+  readable line with the method, the path without its query string, the status or the failure, how long it took, the
+  attempt number and the wait before the next attempt, also as attributes. A record never holds the API key or a
+  body.
+- `IsDeleted` in `MultiSourceCompanyFilters` and `MultiSourceEmployeeFilters`: 1 finds only deleted records, 0 only
+  records that are not deleted. `MultiSourceCompanyResponseModel` has a `ProcessedAt` field.
+- `ExperienceItem` in the multi-source employee types has the `City`, `State`, `Country`, `Latitude`, `Longitude`,
+  `CompanyShorthandName`, `CreatedAt` and `UpdatedAt` fields, and `EducationItem` has `InstitutionShorthandName`,
+  `CreatedAt` and `UpdatedAt`.
+- `APIError.Hint` says what to do next for a 401, 402, 403 or 429, such as checking the API key or getting more
+  credits, and `Error()` prints it after the API's message. It is empty for any other status.
+- `OnProgress` in `WaitForFilesParams`, `IterBulkCollectIDsParams` and `IterBulkCollectESDSLParams` is called with a
+  `WaitProgress` after each check that finds a request's files not ready yet: the request's ID, the checks so far and
+  the time waited. An error it returns ends the wait.
+- `SearchAndCollect` and `SearchFilterAndCollect` on `Client.CompanyPost` and `Client.EmployeePost` keep the post
+  IDs as strings: they return a `PostSearchAndCollectResult`, whose `Resume` is a `PostSearchAndCollectResume`.
+- `MaxCredits` in the params of `CollectManyByID`, `CollectMany`, `SearchAndCollect` and `SearchFilterAndCollect` of
+  every dataset: the run adds up the `x-credits-charged` header of its collects and stops before a collect that would
+  take them over the limit, judged by the charge of the last collect. The first collect is always sent. The run returns
+  the new `*CreditLimitError`, which matches the new `ErrCreditLimit` with `errors.Is`, as `StoppedBy`, with the IDs it
+  did not collect in `Resume` or `NotCollected`. A `MaxCredits` lower than 1 gives an error wrapping
+  `ErrInvalidArgument` before any request.
+- `CollectManyResult.StoppedBy`: the error that stopped a `CollectManyByID` or `CollectMany` run, or `nil`.
+- Recipes in `examples/`: list building, CSV enrichment and bulk export, each a complete program that reads the API key
+  from `CORESIGNAL_API_KEY`. The README links them.
+
+### Changed
+
+- `CollectManyByID` and `CollectMany` of the multi-source datasets take the new `CompanyCollectManyParams`,
+  `EmployeeCollectManyParams` and `JobCollectManyParams`, which have the fields of the collect params and
+  `MaxCredits`. A call that passes a `*CompanyCollectParams`, `*EmployeeCollectParams` or `*JobCollectParams` to them
+  must switch to the new type; `nil` still works. `CollectByID` and `Collect` keep their params.
+- `Error()` of an `APIError` for a 401, 402, 403 or 429 ends with its hint, such as
+  `coresignal: 401 Invalid API key. Hint: Check that the API key passed to the client, or in CORESIGNAL_API_KEY, is
+  valid.` A full stop goes between the server's message and the hint when the message has none. `Message` is unchanged.
+- Every function that takes an Elasticsearch DSL query gives an error wrapping `ErrInvalidArgument` before any request
+  for a query with a top-level `query` key. That is a whole request body, which the API does not accept: pass the
+  query inside it, the value of that key.
+- The search functions, their iterators and `SearchAndCollect` give an error wrapping `ErrInvalidArgument` before any
+  request for a query longer than 15,000 bytes as compact UTF-8 JSON, the API's limit of 15,000 characters as the SDK
+  counts it. When most of the query is a `terms` list on `id`, the message points to `CollectManyByID` and
+  `BulkCollectIDs`. `BulkCollectESDSL` does not check the length.
+- Before a retry, the client waits a random time between half and all of its backoff delay, which still starts at
+  0.5 seconds and doubles up to 60, so clients that fail together do not retry together. A wait the API asks for
+  with `Retry-After` stays exact.
+- `SearchAndCollectResult[R]` and `SearchAndCollectResume` are now aliases of the generic
+  `SearchAndCollectResultOf[K, R]` and `SearchAndCollectResumeOf[K]` with `int64` IDs. Code that uses them compiles
+  as before, but `%T` and reflection show the generic name, such as `coresignal.SearchAndCollectResumeOf[int64]`.
+
+### Fixed
+
+- A `SearchAndCollect` or `SearchFilterAndCollect` resume whose `Pending` lists the same ID twice collects it once.
+  For Posts, the same post ID written in two forms, such as with leading zeros, counts as one.
+
 ## 0.1.0 - 2026-12-07
 
 ### Added

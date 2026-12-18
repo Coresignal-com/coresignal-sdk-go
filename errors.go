@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -15,6 +16,42 @@ var ErrInvalidArgument = errors.New("coresignal: invalid argument")
 func invalidArgument(message string) error {
 	return fmt.Errorf("%w: %s", ErrInvalidArgument, message)
 }
+
+// ErrCreditLimit is matched by the *CreditLimitError a CollectManyByID, CollectMany, SearchAndCollect or
+// SearchFilterAndCollect run returns as StoppedBy when it stopped at its MaxCredits. Check for it with errors.Is.
+var ErrCreditLimit = errors.New("coresignal: credit limit")
+
+// CreditLimitError is the StoppedBy error of a CollectManyByID, CollectMany, SearchAndCollect or SearchFilterAndCollect
+// run whose next collect would have taken the credits it was charged over MaxCredits. The run stops before its next
+// request, a search page or a collect, and does not send it: SearchAndCollect and SearchFilterAndCollect carry on from
+// there with Resume, and CollectManyByID and CollectMany list the keys they did not try in NotCollected. The run
+// returns it in its result, not as the function's error. errors.Is(err, ErrCreditLimit) matches it, and errors.As
+// gives its numbers.
+type CreditLimitError struct {
+	// MaxCredits is the MaxCredits the run was given.
+	MaxCredits int
+	// CreditsCharged is the credits the run was charged, added up from the x-credits-charged header of its collects.
+	CreditsCharged int
+}
+
+// Error describes the stop, with the limit and the credits charged.
+func (e *CreditLimitError) Error() string {
+	return fmt.Sprintf("%v: the run stopped at MaxCredits %d: it was charged %d credits, and the next collect would go "+
+		"over the limit", ErrCreditLimit, e.MaxCredits, e.CreditsCharged)
+}
+
+// Unwrap returns ErrCreditLimit, so that errors.Is matches it.
+func (e *CreditLimitError) Unwrap() error { return ErrCreditLimit }
+
+// ErrNoRecords is matched by the error IterBulkCollectIDs and IterBulkCollectESDSL give when their request, or every
+// one of their requests, matched no records (404), so there is nothing to deliver. Check for it with errors.Is. That
+// error wraps the API's *NotFoundError: errors.As and errors.AsType with *NotFoundError or *APIError match it, though a
+// type assertion to *NotFoundError does not, and its Error text is the NotFoundError's, with the server's message
+// unchanged. Any other 404, such as a file that cannot be
+// downloaded, gives a plain *NotFoundError that does not match ErrNoRecords. Client.DataRequests gives a plain
+// *NotFoundError for a request that matched no records too, since the API answers the same 404 once 30 days have
+// passed since a request.
+var ErrNoRecords = errors.New("coresignal: the Bulk Collect matched no records")
 
 // ErrUnexpectedResponse is wrapped by the error a function returns when the API answered with a success status, but
 // the answer lacks what the function needs, such as GetQueryByNLQuery getting no query. The request was sent and may
@@ -44,17 +81,34 @@ type APIError struct {
 	// RetryAfter is how long the API asked to wait before trying again, from its Retry-After header, or nil when it
 	// did not say. The API sends it with 429 responses and sometimes with 503.
 	RetryAfter *time.Duration
+	// Hint says what to do next, for a 401, 402, 403 or 429, such as checking the API key or getting more credits.
+	// It is empty for any other status. Error prints it after the server's message.
+	Hint string
+	// CorrelationID is the ID of the request, from the response's x-correlation-id header, or nil when the response
+	// has none. Include it when you contact support about this call.
+	CorrelationID *string
 
 	text string
 }
 
-// Error returns the status code and the server's message. It never contains the API key, even when the server's
-// message does.
+// Error returns the status code, the server's message and the hint. It never contains the API key, even when the
+// server's message does.
 func (e *APIError) Error() string {
 	if e.text != "" {
 		return e.text
 	}
-	return fmt.Sprintf("coresignal: %d %s", e.StatusCode, e.Message)
+	return errorText(e.StatusCode, e.Message, e.Hint)
+}
+
+func errorText(statusCode int, message, hint string) string {
+	text := fmt.Sprintf("coresignal: %d %s", statusCode, message)
+	if hint == "" {
+		return text
+	}
+	if !strings.HasSuffix(message, ".") && !strings.HasSuffix(message, "!") && !strings.HasSuffix(message, "?") {
+		text += "."
+	}
+	return text + " Hint: " + hint
 }
 
 // RequestValidationError is a 400 or 422 response: the API did not accept the request. Message and Body say which

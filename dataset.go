@@ -2,9 +2,13 @@ package coresignal
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"iter"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -196,39 +200,42 @@ func (d dataset[Record, Preview, Params]) ready(ctx context.Context, options []R
 }
 
 func (d dataset[Record, Preview, Params]) collectManyByID(
-	ctx context.Context, ids []int64, params *Params, options []RequestOption,
+	ctx context.Context, ids []int64, params *Params, maxCredits *int, options []RequestOption,
 ) (*CollectManyResult[int64, Record], error) {
 	if err := d.ready(ctx, options); err != nil {
 		return nil, err
 	}
-	return collectMany(ctx, ids, idSegment, func(id int64) (*Response[Record], error) {
+	return collectMany(ctx, ids, idSegment, maxCredits, func(id int64) (*Response[Record], error) {
 		return d.collectByID(ctx, id, params, options)
-	}), nil
+	})
 }
 
 func (d dataset[Record, Preview, Params]) collectMany(
-	ctx context.Context, keys []string, params *Params, options []RequestOption,
+	ctx context.Context, keys []string, params *Params, maxCredits *int, options []RequestOption,
 ) (*CollectManyResult[string, Record], error) {
 	if err := d.ready(ctx, options); err != nil {
 		return nil, err
 	}
-	return collectMany(ctx, keys, pathSegment, func(key string) (*Response[Record], error) {
+	return collectMany(ctx, keys, pathSegment, maxCredits, func(key string) (*Response[Record], error) {
 		return d.collect(ctx, key, params, options)
-	}), nil
+	})
 }
 
 func (d dataset[Record, Preview, Params]) searchAndCollect(
-	ctx context.Context, query map[string]any, sort string, maxRecords int, params *Params, settings collectSettings,
-	options []RequestOption,
+	ctx context.Context, query map[string]any, sort string, maxRecords int, params *Params,
+	settings collectSettings[int64], options []RequestOption,
 ) (*SearchAndCollectResult[Record], error) {
 	if err := d.ready(ctx, options); err != nil {
 		return nil, err
 	}
-	if query == nil {
-		return nil, invalidArgument("the query must not be nil")
+	if err := checkedQuery(query); err != nil {
+		return nil, err
 	}
 	if _, sorted := query["sort"]; sorted {
 		return nil, invalidArgument("the query has its own sort: pass the sort as the sort argument instead")
+	}
+	if err := searchedQuery(query); err != nil {
+		return nil, err
 	}
 	return searchAndCollect(ctx, query, sort, maxRecords, settings,
 		func(after *string, pageSize int) (*Response[[]int64], error) {
@@ -239,7 +246,7 @@ func (d dataset[Record, Preview, Params]) searchAndCollect(
 }
 
 func (d dataset[Record, Preview, Params]) searchFilterAndCollect(
-	ctx context.Context, filters any, sort string, maxRecords int, params *Params, settings collectSettings,
+	ctx context.Context, filters any, sort string, maxRecords int, params *Params, settings collectSettings[int64],
 	options []RequestOption,
 ) (*SearchAndCollectResult[Record], error) {
 	if err := d.ready(ctx, options); err != nil {
@@ -251,4 +258,184 @@ func (d dataset[Record, Preview, Params]) searchFilterAndCollect(
 			return d.searchFilter(ctx, filters, &call, options)
 		},
 		func(id int64) (*Response[Record], error) { return d.collectByID(ctx, id, params, options) })
+}
+
+type postDataset[Record any] struct {
+	dataset dataset[Record, struct{}, PostCollectParams]
+}
+
+func newPostDataset[Record any](client *Client, path string) postDataset[Record] {
+	return postDataset[Record]{dataset: dataset[Record, struct{}, PostCollectParams]{client: client, path: path}}
+}
+
+func postIDSegment(postID string) (string, error) {
+	digits := strings.TrimSpace(postID)
+	notDigit := func(character rune) bool { return character < '0' || character > '9' }
+	if digits == "" || strings.ContainsFunc(digits, notDigit) || strings.Trim(digits, "0") == "" {
+		return "", invalidArgument(`a post ID must be the digits of a whole number of 1 or greater, such as ` +
+			`"7535541960690840123"`)
+	}
+	return strings.TrimLeft(digits, "0"), nil
+}
+
+func (d postDataset[Record]) collect(
+	ctx context.Context, postID string, params *PostCollectParams, options []RequestOption,
+) (*Response[Record], error) {
+	segment, err := postIDSegment(postID)
+	if err != nil {
+		return nil, err
+	}
+	return d.dataset.record(ctx, "/collect/"+segment, params, nil, options)
+}
+
+func (d postDataset[Record]) searchESDSL(
+	ctx context.Context, query map[string]any, params *SearchESDSLParams, options []RequestOption,
+) (*Response[[]string], error) {
+	var sort []string
+	if params != nil {
+		sort = params.Sort
+	}
+	body, err := checkedESDSL(query, sort, postsByIDs)
+	if err != nil {
+		return nil, err
+	}
+	return request[[]string](ctx, d.dataset.client, d.dataset.post("/search/es_dsl", params, body), options)
+}
+
+func (d postDataset[Record]) searchFilter(
+	ctx context.Context, filters any, params *SearchFilterParams, options []RequestOption,
+) (*Response[[]string], error) {
+	body, err := checkedPostFilters(filters)
+	if err != nil {
+		return nil, err
+	}
+	return request[[]string](ctx, d.dataset.client, d.dataset.post("/search/filter", params, body), options)
+}
+
+func checkedPostFilters(filters any) ([]byte, error) {
+	body, err := jsonBody(filters)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, fmt.Errorf("%w: the filters must be written as a JSON object: %w", ErrInvalidArgument, err)
+	}
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		if string(fields[key]) == "null" {
+			return nil, invalidArgument(key + " is set with Null, but a Posts filter does not take null: " +
+				"leave it unset to search without it")
+		}
+	}
+	return body, nil
+}
+
+func (d postDataset[Record]) iterSearchESDSL(
+	ctx context.Context, query map[string]any, params *SearchESDSLParams, options []RequestOption,
+) iter.Seq2[string, error] {
+	var page SearchESDSLParams
+	if params != nil {
+		page = *params
+	}
+	return pagesAfter(func(after *string) (*Response[[]string], error) {
+		call := page
+		call.After = after
+		return d.searchESDSL(ctx, query, &call, options)
+	}, searchPostIDs, page.After)
+}
+
+func (d postDataset[Record]) iterSearchFilter(
+	ctx context.Context, filters any, params *SearchFilterParams, options []RequestOption,
+) iter.Seq2[string, error] {
+	var page SearchFilterParams
+	if params != nil {
+		page = *params
+	}
+	return pagesAfter(func(after *string) (*Response[[]string], error) {
+		call := page
+		call.After = after
+		return d.searchFilter(ctx, filters, &call, options)
+	}, searchPostIDs, page.After)
+}
+
+func (d postDataset[Record]) searchAndCollect(
+	ctx context.Context, query map[string]any, sort string, maxRecords int, params *PostSearchAndCollectParams,
+	options []RequestOption,
+) (*PostSearchAndCollectResult[Record], error) {
+	if err := d.dataset.ready(ctx, options); err != nil {
+		return nil, err
+	}
+	if err := checkedQuery(query); err != nil {
+		return nil, err
+	}
+	if _, sorted := query["sort"]; sorted {
+		return nil, invalidArgument("the query has its own sort: pass the sort as the sort argument instead")
+	}
+	if _, err := checkedESDSL(query, []string{sort}, postsByIDs); err != nil {
+		return nil, err
+	}
+	params, err := checkedPostParams(params)
+	if err != nil {
+		return nil, err
+	}
+	collect, settings := params.parts()
+	return searchAndCollect(ctx, query, sort, maxRecords, settings,
+		func(after *string, pageSize int) (*Response[[]string], error) {
+			call := SearchESDSLParams{Sort: []string{sort}, ItemsPerPage: &pageSize, After: after}
+			return d.searchESDSL(ctx, query, &call, options)
+		},
+		func(postID string) (*Response[Record], error) { return d.collect(ctx, postID, collect, options) })
+}
+
+func (d postDataset[Record]) searchFilterAndCollect(
+	ctx context.Context, filters any, sort string, maxRecords int, params *PostSearchAndCollectParams,
+	options []RequestOption,
+) (*PostSearchAndCollectResult[Record], error) {
+	if err := d.dataset.ready(ctx, options); err != nil {
+		return nil, err
+	}
+	if _, err := checkedPostFilters(filters); err != nil {
+		return nil, err
+	}
+	params, err := checkedPostParams(params)
+	if err != nil {
+		return nil, err
+	}
+	collect, settings := params.parts()
+	return searchAndCollect(ctx, filters, sort, maxRecords, settings,
+		func(after *string, pageSize int) (*Response[[]string], error) {
+			call := SearchFilterParams{ItemsPerPage: &pageSize, After: after, Sort: &sort}
+			return d.searchFilter(ctx, filters, &call, options)
+		},
+		func(postID string) (*Response[Record], error) { return d.collect(ctx, postID, collect, options) })
+}
+
+func checkedPostParams(params *PostSearchAndCollectParams) (*PostSearchAndCollectParams, error) {
+	if params == nil || params.Resume == nil {
+		return params, nil
+	}
+	resume := *params.Resume
+	resume.Pending = make([]string, 0, len(params.Resume.Pending))
+	for _, postID := range params.Resume.Pending {
+		segment, err := postIDSegment(postID)
+		if err != nil {
+			return nil, invalidArgument(fmt.Sprintf("Resume.Pending holds %q, which is not a post ID", postID))
+		}
+		resume.Pending = append(resume.Pending, segment)
+	}
+	checked := *params
+	checked.Resume = &resume
+	return &checked, nil
+}
+
+func (d postDataset[Record]) collectMany(
+	ctx context.Context, postIDs []string, params *PostCollectManyParams, options []RequestOption,
+) (*CollectManyResult[string, Record], error) {
+	if err := d.dataset.ready(ctx, options); err != nil {
+		return nil, err
+	}
+	collect, maxCredits := params.parts()
+	return collectMany(ctx, postIDs, postIDSegment, maxCredits, func(postID string) (*Response[Record], error) {
+		return d.collect(ctx, postID, collect, options)
+	})
 }

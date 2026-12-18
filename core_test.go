@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -341,6 +342,46 @@ func TestBackoffDoublesUpToAMinute(t *testing.T) {
 	}
 	if got := backoffDelay(1000); got != time.Minute {
 		t.Fatalf("backoffDelay(1000) = %v", got)
+	}
+}
+
+func withJitter(t *testing.T, random func() float64) {
+	t.Helper()
+	before := jitter
+	jitter = random
+	t.Cleanup(func() { jitter = before })
+}
+
+func TestBackoffCanBeAsShortAsHalfTheDelay(t *testing.T) {
+	withJitter(t, func() float64 { return 0 })
+	for attempts, lowest := range map[int]time.Duration{1: 250 * time.Millisecond, 2: 500 * time.Millisecond,
+		12: 30 * time.Second} {
+		if got := backoffDelay(attempts); got != lowest {
+			t.Errorf("backoffDelay(%d) = %v, want %v", attempts, got, lowest)
+		}
+	}
+}
+
+func TestBackoffWaitsAreRandomFromHalfToAllOfTheDelay(t *testing.T) {
+	withJitter(t, rand.Float64)
+	seen := map[time.Duration]bool{}
+	for range 200 {
+		wait := backoffDelay(2)
+		if wait < 500*time.Millisecond || wait > time.Second {
+			t.Fatalf("backoffDelay(2) = %v, want 500ms to 1s", wait)
+		}
+		seen[wait] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("200 waits were all %v", seen)
+	}
+}
+
+func TestARetryAfterIsWaitedExactly(t *testing.T) {
+	withJitter(t, func() float64 { return 0 })
+	delay, retry := retryDelay(http.StatusTooManyRequests, http.Header{"Retry-After": {"2"}}, 1, time.Now())
+	if !retry || delay != 2*time.Second {
+		t.Fatalf("retryDelay = %v, %v; want 2s, true", delay, retry)
 	}
 }
 

@@ -48,7 +48,8 @@ func jobIDSegment(id int64) (string, error) {
 // call.
 //
 // NextPageAfter of the response is the cursor for the next page, or nil on the last page, and TotalResults counts all
-// matches. The error wraps ErrInvalidArgument when query is nil or cannot be written as JSON.
+// matches. The error wraps ErrInvalidArgument when query is nil, has a top-level "query" key, is longer than 15,000
+// bytes as compact UTF-8 JSON or cannot be written as JSON.
 func (m *JobMultiSource) SearchESDSL(
 	ctx context.Context, query map[string]any, params *SearchESDSLParams, options ...RequestOption,
 ) (*Response[[]int64], error) {
@@ -58,7 +59,8 @@ func (m *JobMultiSource) SearchESDSL(
 // SearchESDSLPreview searches jobs with an Elasticsearch Query DSL query and returns a short preview of each match,
 // one page per call.
 //
-// The error wraps ErrInvalidArgument when query is nil or cannot be written as JSON.
+// The error wraps ErrInvalidArgument when query is nil, has a top-level "query" key, is longer than 15,000 bytes as
+// compact UTF-8 JSON or cannot be written as JSON.
 func (m *JobMultiSource) SearchESDSLPreview(
 	ctx context.Context, query map[string]any, params *SearchESDSLPreviewParams, options ...RequestOption,
 ) (*Response[[]MultiSourceJobPreview], error) {
@@ -68,9 +70,10 @@ func (m *JobMultiSource) SearchESDSLPreview(
 // SemanticSearchESDSL searches jobs with an Elasticsearch Query DSL query, with synonyms added to some of its phrases,
 // and returns the IDs of the matches, one page per call.
 //
-// Synonyms are injected only into a match_phrase on title. Every other part of the query runs unchanged. Data holds
-// the IDs under Results and the synonyms that were added under Metadata. The error wraps ErrInvalidArgument when query
-// is nil or cannot be written as JSON, or when Threshold or Boost is not a finite number.
+// Synonyms are injected only into a match_phrase on title. Every other part of the query runs unchanged. Data holds the
+// IDs under Results and the synonyms that were added under Metadata. The error wraps ErrInvalidArgument when query is
+// nil, has a top-level "query" key, is longer than 15,000 bytes as compact UTF-8 JSON or cannot be written as JSON, or
+// when Threshold or Boost is not a finite number.
 func (m *JobMultiSource) SemanticSearchESDSL(
 	ctx context.Context, query map[string]any, params *SemanticSearchESDSLParams, options ...RequestOption,
 ) (*Response[SemanticSearchResult], error) {
@@ -78,11 +81,15 @@ func (m *JobMultiSource) SemanticSearchESDSL(
 }
 
 // JobSearchAndCollectParams holds the parameters of SearchAndCollect. A nil *JobSearchAndCollectParams returns all
-// fields and spaces the requests to 5 per second.
+// fields, spaces the requests to 5 per second and sets no credit limit.
 type JobSearchAndCollectParams struct {
 	// RequestsPerSecond is the most requests to send per second, searches and collects together. Set it to your plan's
 	// rate limit. It is 5 when nil.
 	RequestsPerSecond *float64
+	// MaxCredits is the most credits the run may be charged, added up from the x-credits-charged header of each
+	// collect. The run stops before a collect that would go over it, judged by the charge of the last collect, and
+	// returns a *CreditLimitError as StoppedBy. The first collect is always sent. Nil sets no limit.
+	MaxCredits *int
 	// Fields lists the fields to return for each record. All fields are returned when it is empty.
 	Fields []string
 	// Resume is the Resume of an earlier result, to carry on where that run stopped. Pass the same query and sort as
@@ -90,12 +97,12 @@ type JobSearchAndCollectParams struct {
 	Resume *SearchAndCollectResume
 }
 
-func (p *JobSearchAndCollectParams) parts() (*JobCollectParams, collectSettings) {
+func (p *JobSearchAndCollectParams) parts() (*JobCollectParams, collectSettings[int64]) {
 	if p == nil {
-		return nil, collectSettings{}
+		return nil, collectSettings[int64]{}
 	}
 	return &JobCollectParams{Fields: p.Fields},
-		collectSettings{requestsPerSecond: p.RequestsPerSecond, resume: p.Resume}
+		collectSettings[int64]{requestsPerSecond: p.RequestsPerSecond, maxCredits: p.MaxCredits, resume: p.Resume}
 }
 
 // IterSearchESDSL searches jobs with an Elasticsearch Query DSL query and goes through the IDs of every match, page by
@@ -134,20 +141,41 @@ func (m *JobMultiSource) IterSemanticSearchESDSL(
 	return m.dataset.iterSemanticSearchESDSL(ctx, query, params, options)
 }
 
+// JobCollectManyParams holds the parameters of CollectManyByID. A nil *JobCollectManyParams returns all fields and sets
+// no credit limit.
+type JobCollectManyParams struct {
+	// Fields lists the fields to return for each record. All fields are returned when it is empty.
+	Fields []string
+	// MaxCredits is the most credits the run may be charged, added up from the x-credits-charged header of each
+	// collect. The run stops before a collect that would go over it, judged by the charge of the last collect, and
+	// returns a *CreditLimitError as StoppedBy. The first collect is always sent. Nil sets no limit.
+	MaxCredits *int
+}
+
+func (p *JobCollectManyParams) parts() (*JobCollectParams, *int) {
+	if p == nil {
+		return nil, nil
+	}
+	return &JobCollectParams{Fields: p.Fields}, p.MaxCredits
+}
+
 // CollectManyByID collects many job records by their numeric IDs, one CollectByID request each, in the order given.
 // Each ID is collected once, even when it is given more than once, and an ID below 1 is in Errors without a request.
 // CollectManyResult says which errors stop the run.
 //
-// The error wraps ErrInvalidArgument, before any request, when ctx is nil or an option cannot be used.
+// The error wraps ErrInvalidArgument, before any request, when ctx is nil, an option cannot be used or MaxCredits is
+// less than 1.
 func (m *JobMultiSource) CollectManyByID(
-	ctx context.Context, ids []int64, params *JobCollectParams, options ...RequestOption,
+	ctx context.Context, ids []int64, params *JobCollectManyParams, options ...RequestOption,
 ) (*CollectManyResult[int64, MultiSourceJobResponseModel], error) {
 	if err := m.dataset.ready(ctx, options); err != nil {
 		return nil, err
 	}
-	return collectMany(ctx, ids, jobIDSegment, func(id int64) (*Response[MultiSourceJobResponseModel], error) {
-		return m.dataset.collectByID(ctx, id, params, options)
-	}), nil
+	collect, maxCredits := params.parts()
+	return collectMany(ctx, ids, jobIDSegment, maxCredits,
+		func(id int64) (*Response[MultiSourceJobResponseModel], error) {
+			return m.dataset.collectByID(ctx, id, collect, options)
+		})
 }
 
 // SearchAndCollect searches jobs with an Elasticsearch Query DSL query and collects each match's full record, in the
@@ -161,10 +189,11 @@ func (m *JobMultiSource) CollectManyByID(
 // connection failed is in Errors instead, so a resumed run does not send it again. Each collected record is charged
 // like CollectByID.
 //
-// The error wraps ErrInvalidArgument, before any request, when ctx is nil, an option cannot be used, query is nil or
-// has its own sort, sort is blank, maxRecords is less than 1, RequestsPerSecond is not greater than 0, or Resume comes
-// from another query or sort. It is a *RequestValidationError when the API does not accept the query, the sort or the
-// params before any record was collected; later, that stops the run instead.
+// The error wraps ErrInvalidArgument, before any request, when ctx is nil, an option cannot be used, query is nil, has
+// a top-level "query" key or its own sort, is longer than 15,000 bytes as compact UTF-8 JSON, sort is blank, maxRecords
+// or MaxCredits is less than 1, RequestsPerSecond is not greater than 0, or Resume comes from another query or sort. It
+// is a *RequestValidationError when the API does not accept the query, the sort or the params before any record was
+// collected; later, that stops the run instead.
 func (m *JobMultiSource) SearchAndCollect(
 	ctx context.Context, query map[string]any, sort string, maxRecords int, params *JobSearchAndCollectParams,
 	options ...RequestOption,
@@ -188,15 +217,67 @@ func (m *JobMultiSource) BulkCollectIDs(
 
 // BulkCollectESDSL starts a Bulk Collect request for the jobs an Elasticsearch Query DSL query matches.
 //
-// It takes the same query as SearchESDSL. The API prepares the matching records as files: pass the RequestID it
-// returns to Client.DataRequests.WaitForFiles, then save each file with Client.DataRequests.Download. A request that
-// matches more than 10,000 records fails, so set params.Limit for a broad query. The status is 201. The error wraps
-// ErrInvalidArgument, before any request, when query is nil or cannot be written as JSON. It is a
-// *PaymentRequiredError when the account does not have enough credits, and an *APIError with status 409 while an
-// identical request, with the same query, Limit and WebhookURL, is still in progress; the same request sent after that
-// one has finished starts a new request, which is charged again.
+// It takes the same query as SearchESDSL. The API prepares the matching records as files: pass the RequestID it returns
+// to Client.DataRequests.WaitForFiles, then save each file with Client.DataRequests.Download. A request that matches
+// more than 10,000 records fails, so set params.Limit for a broad query. The status is 201. The error wraps
+// ErrInvalidArgument, before any request, when query is nil, has a top-level "query" key or cannot be written as JSON.
+// It is a *PaymentRequiredError when the account does not have enough credits, and an *APIError with status 409 while
+// an identical request, with the same query, Limit and WebhookURL, is still in progress; the same request sent after
+// that one has finished starts a new request, which is charged again.
 func (m *JobMultiSource) BulkCollectESDSL(
 	ctx context.Context, query map[string]any, params *BulkCollectESDSLParams, options ...RequestOption,
 ) (*Response[DataRequestCreated], error) {
 	return m.dataset.bulkCollectESDSL(ctx, query, params, options)
+}
+
+// IterBulkCollectIDs collects job records by their numeric IDs with Bulk Collect, and goes through them in a range
+// loop: for job, err := range client.JobMultiSource.IterBulkCollectIDs(ctx, ids, nil).
+//
+// It does in one call what BulkCollectIDs and Client.DataRequests do in steps: it starts the request, waits for its
+// files, downloads each file to a temporary file, deleted after, and gives the records in it, each as a BulkRecord:
+// Data with the fields its type knows, and Body with the record exactly as the API sent it, with the same fields as
+// CollectByID. Each ID is collected once, even when it is given more than once. More than 10,000 IDs are sent as
+// several requests of up to 10,000, one after another: the next starts only once the loop has gone through the records
+// of the one before, so leaving the loop early starts no more requests. Each request is charged when it starts, for the
+// records it matches, and one that matched no records is skipped. Each range loop over the sequence starts the requests
+// again, and they are charged again.
+//
+// The loop gives an error wrapping ErrInvalidArgument, before any request, when an ID is less than 1 or PollInterval or
+// MaxWait is not greater than 0. Any other error ends the loop after the records of the requests before it: a
+// *PaymentRequiredError when the account does not have enough credits for a request. When none of the requests matched
+// any records, the error matches ErrNoRecords with errors.Is and wraps the API's *NotFoundError, so errors.As and
+// errors.AsType with *NotFoundError match it. Once a request has started, its other errors name it, so
+// Client.DataRequests can still wait for it and download its files, and wrap the error: ErrFilesNotReady when its files
+// are not ready after MaxWait, a plain *NotFoundError when one of its files is not found, after the records before it,
+// the context's error when ctx is done, or the error of a download.
+func (m *JobMultiSource) IterBulkCollectIDs(
+	ctx context.Context, ids []int64, params *IterBulkCollectIDsParams, options ...RequestOption,
+) iter.Seq2[BulkRecord[MultiSourceJobResponseModel], error] {
+	return m.dataset.iterBulkCollectIDs(ctx, ids, params, options)
+}
+
+// IterBulkCollectESDSL collects the jobs an Elasticsearch Query DSL query matches with Bulk Collect, and goes through
+// them in a range loop: for job, err := range client.JobMultiSource.IterBulkCollectESDSL(ctx, query, nil).
+//
+// It does in one call what BulkCollectESDSL and Client.DataRequests do in steps: it starts the request, waits for its
+// files, downloads each file to a temporary file, deleted after, and gives the records in it, each as a BulkRecord:
+// Data with the fields its type knows, and Body with the record exactly as the API sent it, with the same fields as
+// CollectByID. The request is charged when it starts, for the records it matches. A request that matches more than
+// 10,000 records fails, so set params.Limit for a broad query. Each range loop over the sequence starts the request
+// again, and it is charged again.
+//
+// The loop gives an error wrapping ErrInvalidArgument, before any request, when query is nil, has a top-level "query"
+// key or cannot be written as JSON, or PollInterval or MaxWait is not greater than 0. Any other error ends the loop: a
+// *PaymentRequiredError when the account does not have enough credits, or an *APIError with status 409 while an
+// identical request, with the same query and Limit, is still in progress. When the query matched no records, the error
+// matches ErrNoRecords with errors.Is and wraps the API's *NotFoundError, so errors.As and errors.AsType with
+// *NotFoundError match it. Once the request has started, its other errors name it, so Client.DataRequests can still
+// wait for it and download its files, and wrap the error: a *RequestValidationError when it matched more than 10,000,
+// ErrFilesNotReady when its files are not ready after MaxWait, a plain *NotFoundError when one of its files is not
+// found, after the records before it, the context's error
+// when ctx is done, or the error of a download.
+func (m *JobMultiSource) IterBulkCollectESDSL(
+	ctx context.Context, query map[string]any, params *IterBulkCollectESDSLParams, options ...RequestOption,
+) iter.Seq2[BulkRecord[MultiSourceJobResponseModel], error] {
+	return m.dataset.iterBulkCollectESDSL(ctx, query, params, options)
 }

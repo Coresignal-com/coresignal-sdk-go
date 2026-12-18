@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"math"
 	"net/http"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -235,7 +237,8 @@ func TestCollectManyCollectsEachKeyOnceAndListsTheOnesItRefuses(t *testing.T) {
 	client, requests := routedClient(t, func(recorded) answer { return answer{http.StatusOK, nil, `{"id": 7}`} })
 
 	result, err := client.EmployeeMultiSource.CollectMany(context.Background(), []string{"jane-example",
-		"jane-example#about", " ", "https://www.example.com/in/john-example"}, &EmployeeCollectParams{Fields: []string{"id"}})
+		"jane-example#about", " ", "https://www.example.com/in/john-example"},
+		&EmployeeCollectManyParams{Fields: []string{"id"}})
 
 	if err != nil {
 		t.Fatal(err)
@@ -244,8 +247,10 @@ func TestCollectManyCollectsEachKeyOnceAndListsTheOnesItRefuses(t *testing.T) {
 		"https://www.example.com/in/john-example"}) {
 		t.Fatalf("collected %v", ids)
 	}
-	if len(result.Errors) != 1 || !errors.Is(result.Errors[" "], ErrInvalidArgument) || len(result.NotCollected) != 0 {
-		t.Fatalf("got the errors %v and not collected %v", result.Errors, result.NotCollected)
+	if len(result.Errors) != 1 || !errors.Is(result.Errors[" "], ErrInvalidArgument) || len(result.NotCollected) != 0 ||
+		result.StoppedBy != nil {
+		t.Fatalf("got the errors %v, not collected %v and stopped by %v", result.Errors, result.NotCollected,
+			result.StoppedBy)
 	}
 	if record := result.Records[0]; deref(record.Data.ID) != int64(7) || string(record.Body) != `{"id": 7}` {
 		t.Fatalf("got the record %+v", record)
@@ -261,7 +266,7 @@ func TestJobCollectManyByIDListsIDsBelowOneWithoutARequest(t *testing.T) {
 	client, requests := recordingClient(t, http.StatusOK, nil, `{"id": 5}`)
 
 	result, err := client.JobMultiSource.CollectManyByID(context.Background(), []int64{0, 5, -2, 5},
-		&JobCollectParams{Fields: []string{"id"}})
+		&JobCollectManyParams{Fields: []string{"id"}})
 
 	if err != nil {
 		t.Fatal(err)
@@ -283,8 +288,327 @@ func TestCollectManyStopsWhenTheContextIsDoneAndListsTheUnsentKeysAsNotCollected
 	result, err := client.CompanyMultiSource.CollectManyByID(ctx, []int64{1, 2, 3}, nil)
 
 	if err != nil || len(result.Records) != 0 || len(result.Errors) != 0 ||
-		!slices.Equal(result.NotCollected, []int64{1, 2, 3}) || len(*requests) != 0 {
+		!slices.Equal(result.NotCollected, []int64{1, 2, 3}) || !errors.Is(result.StoppedBy, context.Canceled) ||
+		len(*requests) != 0 {
 		t.Fatalf("got %+v, %v after %d requests", result, err, len(*requests))
+	}
+}
+
+func TestCollectManyStoppedByTheContextAfterAnAnswerGivesTheContextError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client, transport := scriptedClient(t, []func(*http.Request) (*http.Response, error){
+		func(request *http.Request) (*http.Response, error) {
+			cancel()
+			return status(http.StatusNotFound, nil, `{"detail": "Company not found"}`)(request)
+		},
+	})
+
+	result, err := client.CompanyMultiSource.CollectManyByID(ctx, []int64{1, 2}, nil)
+
+	if err != nil || !isAs[*NotFoundError](result.Errors[1]) || !slices.Equal(result.NotCollected, []int64{2}) ||
+		!errors.Is(result.StoppedBy, context.Canceled) || isAs[*NotFoundError](result.StoppedBy) ||
+		len(transport.requests) != 1 {
+		t.Fatalf("got %+v, %v after %d requests", result, err, len(transport.requests))
+	}
+}
+
+func TestCollectManyStoppedByIsTheErrorOfTheKeyThatStoppedTheRun(t *testing.T) {
+	for _, code := range []int{http.StatusPaymentRequired, http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusTooManyRequests} {
+		client, requests := routedClient(t, func(request recorded) answer {
+			if strings.HasSuffix(request.requestURI, "/collect/2") {
+				return answer{code, nil, `{"detail": "stopped"}`}
+			}
+			return collectedRecord(request)
+		})
+
+		result, err := client.CompanyMultiSource.CollectManyByID(context.Background(), []int64{1, 2, 3}, nil,
+			WithMaxRetries(0))
+
+		if err != nil || result.StoppedBy == nil || result.StoppedBy != result.Errors[2] ||
+			!slices.Equal(result.NotCollected, []int64{3}) || len(*requests) != 2 {
+			t.Fatalf("%d gave %+v, %v after %d requests", code, result, err, len(*requests))
+		}
+	}
+}
+
+func TestCollectManyStoppedByIsTheThirdServerErrorInARow(t *testing.T) {
+	client, _ := routedClient(t, func(request recorded) answer {
+		if strings.HasSuffix(request.requestURI, "/collect/1") || strings.HasSuffix(request.requestURI, "/collect/5") {
+			return collectedRecord(request)
+		}
+		return answer{http.StatusBadGateway, nil, `{"detail": "Bad gateway"}`}
+	})
+
+	result, err := client.CompanyMultiSource.CollectManyByID(context.Background(), []int64{1, 2, 3, 4, 5}, nil)
+
+	if err != nil || !isAs[*ServerError](result.StoppedBy) || result.StoppedBy != result.Errors[4] ||
+		!slices.Equal(recordIDs(result.Records), []int64{1}) || !slices.Equal(result.NotCollected, []int64{5}) {
+		t.Fatalf("got %+v, %v", result, err)
+	}
+}
+
+func TestCollectManyThatTriesEveryKeyHasNoStoppedBy(t *testing.T) {
+	client, _ := routedClient(t, func(request recorded) answer {
+		if strings.HasSuffix(request.requestURI, "/collect/2") {
+			return answer{http.StatusNotFound, nil, `{"detail": "Company not found"}`}
+		}
+		return collectedRecord(request)
+	})
+
+	result, err := client.CompanyMultiSource.CollectManyByID(context.Background(), []int64{1, 2, 3}, nil)
+
+	if err != nil || result.StoppedBy != nil || len(result.NotCollected) != 0 || len(result.Errors) != 1 {
+		t.Fatalf("got %+v, %v", result, err)
+	}
+}
+
+func charging(search string, charges map[string]string) func(recorded) answer {
+	return func(request recorded) answer {
+		if request.method == http.MethodPost {
+			return answer{http.StatusOK, nil, search}
+		}
+		reply := collectedRecord(request)
+		reply.header = chargeHeader(charges[path.Base(strings.Split(request.requestURI, "?")[0])])
+		return reply
+	}
+}
+
+func chargeHeader(credits string) http.Header {
+	if credits == "" {
+		return nil
+	}
+	return http.Header{"X-Credits-Charged": {credits}}
+}
+
+func collectManyWithin(t *testing.T, charges map[string]string, ids []int64, maxCredits *int) (
+	*CollectManyResult[int64, MultiSourceCompanyResponseModel], []string,
+) {
+	t.Helper()
+	client, requests := routedClient(t, charging(`[]`, charges))
+	result, err := client.CompanyMultiSource.CollectManyByID(context.Background(), ids,
+		&CompanyCollectManyParams{MaxCredits: maxCredits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collected := []string{}
+	for _, uri := range requestURIs(*requests) {
+		collected = append(collected, path.Base(uri))
+	}
+	return result, collected
+}
+
+func TestCollectManyStopsBeforeACollectThatWouldGoOverMaxCredits(t *testing.T) {
+	result, collected := collectManyWithin(t, map[string]string{"1": "2", "2": "2", "3": "2"}, []int64{1, 2, 3, 4},
+		new(5))
+
+	if !slices.Equal(collected, []string{"1", "2"}) || !slices.Equal(recordIDs(result.Records), []int64{1, 2}) ||
+		len(result.Errors) != 0 || !slices.Equal(result.NotCollected, []int64{3, 4}) {
+		t.Fatalf("collected %v and got %+v", collected, result)
+	}
+	if limit, ok := errors.AsType[*CreditLimitError](result.StoppedBy); !ok || !errors.Is(limit, ErrCreditLimit) ||
+		errors.Is(limit, ErrInvalidArgument) || limit.MaxCredits != 5 || limit.CreditsCharged != 4 ||
+		!strings.Contains(limit.Error(), "MaxCredits 5") || !strings.Contains(limit.Error(), "charged 4 credits") {
+		t.Fatalf("stopped by %v", result.StoppedBy)
+	}
+}
+
+func TestCollectManySendsTheFirstCollectWhateverMaxCreditsIs(t *testing.T) {
+	result, collected := collectManyWithin(t, map[string]string{"1": "3"}, []int64{1, 2}, new(1))
+
+	if !slices.Equal(collected, []string{"1"}) || !slices.Equal(result.NotCollected, []int64{2}) ||
+		!errors.Is(result.StoppedBy, ErrCreditLimit) {
+		t.Fatalf("collected %v and got %+v", collected, result)
+	}
+}
+
+func TestACollectWithoutAChargeCountsNothingTowardMaxCredits(t *testing.T) {
+	result, collected := collectManyWithin(t, map[string]string{"1": "2", "3": "2", "4": "2"}, []int64{1, 2, 3, 4},
+		new(4))
+
+	if !slices.Equal(collected, []string{"1", "2", "3"}) || !slices.Equal(result.NotCollected, []int64{4}) {
+		t.Fatalf("collected %v and got %+v", collected, result)
+	}
+}
+
+func TestACollectManyRunThatEndsWithinMaxCreditsIsNotStopped(t *testing.T) {
+	result, collected := collectManyWithin(t, map[string]string{"1": "2", "2": "2"}, []int64{1, 2}, new(4))
+
+	if !slices.Equal(collected, []string{"1", "2"}) || result.StoppedBy != nil || len(result.NotCollected) != 0 {
+		t.Fatalf("collected %v and got %+v", collected, result)
+	}
+}
+
+func TestCollectManyWithoutMaxCreditsIsNotStoppedByAnyCharge(t *testing.T) {
+	result, collected := collectManyWithin(t, map[string]string{"1": "5000", "2": "5000"}, []int64{1, 2}, nil)
+
+	if !slices.Equal(collected, []string{"1", "2"}) || result.StoppedBy != nil {
+		t.Fatalf("collected %v and got %+v", collected, result)
+	}
+}
+
+func searchAndCollectWithin(t *testing.T, search, charge string, maxRecords int, maxCredits *int,
+	resume *SearchAndCollectResume,
+) (*SearchAndCollectResult[MultiSourceCompanyResponseModel], *[]recorded) {
+	t.Helper()
+	charges := map[string]string{}
+	for id := range 10 {
+		charges[strconv.Itoa(id)] = charge
+	}
+	client, requests := routedClient(t, charging(search, charges))
+	result, err := client.CompanyMultiSource.SearchAndCollect(context.Background(), matchAll(), "id", maxRecords,
+		&CompanySearchAndCollectParams{RequestsPerSecond: new(math.Inf(1)), MaxCredits: maxCredits, Resume: resume})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result, requests
+}
+
+func TestSearchAndCollectStopsBeforeACollectThatWouldGoOverMaxCreditsWithItsIDPending(t *testing.T) {
+	result, requests := searchAndCollectWithin(t, `[1, 2, 3, 4]`, "2", 10, new(5), nil)
+
+	want := []string{"/cdapi/v2/company_multi_source/search/es_dsl?items_per_page=10",
+		"/cdapi/v2/company_multi_source/collect/1", "/cdapi/v2/company_multi_source/collect/2"}
+	if uris := requestURIs(*requests); !slices.Equal(uris, want) {
+		t.Fatalf("sent %v", uris)
+	}
+	if !slices.Equal(recordIDs(result.Records), []int64{1, 2}) || len(result.Errors) != 0 || result.Resume == nil ||
+		!slices.Equal(result.Resume.Pending, []int64{3, 4}) {
+		t.Fatalf("got %+v", result)
+	}
+	if limit, ok := errors.AsType[*CreditLimitError](result.StoppedBy); !ok || !errors.Is(limit, ErrCreditLimit) ||
+		limit.MaxCredits != 5 || limit.CreditsCharged != 4 {
+		t.Fatalf("stopped by %v", result.StoppedBy)
+	}
+}
+
+func TestAResumedRunCountsOnlyItsOwnCredits(t *testing.T) {
+	first, _ := searchAndCollectWithin(t, `[1, 2, 3]`, "2", 10, new(2), nil)
+	if first.Resume == nil || !slices.Equal(first.Resume.Pending, []int64{2, 3}) {
+		t.Fatalf("the first run gave %+v", first)
+	}
+
+	second, requests := searchAndCollectWithin(t, `[1, 2, 3]`, "2", 10, new(2), first.Resume)
+
+	if uris := requestURIs(*requests); !slices.Equal(uris, []string{"/cdapi/v2/company_multi_source/collect/2"}) {
+		t.Fatalf("the resumed run sent %v", uris)
+	}
+	if !errors.Is(second.StoppedBy, ErrCreditLimit) || second.Resume == nil ||
+		!slices.Equal(second.Resume.Pending, []int64{3}) {
+		t.Fatalf("the resumed run gave %+v", second)
+	}
+}
+
+func TestASearchAndCollectRunThatReachesMaxRecordsWithinMaxCreditsIsNotStopped(t *testing.T) {
+	result, _ := searchAndCollectWithin(t, `[1, 2, 3]`, "2", 2, new(4), nil)
+
+	if !slices.Equal(recordIDs(result.Records), []int64{1, 2}) || result.StoppedBy != nil {
+		t.Fatalf("got %+v", result)
+	}
+}
+
+func TestSearchAndCollectWithoutMaxCreditsIsNotStoppedByAnyCharge(t *testing.T) {
+	result, _ := searchAndCollectWithin(t, `[1, 2]`, "5000", 10, nil, nil)
+
+	if !slices.Equal(recordIDs(result.Records), []int64{1, 2}) || result.StoppedBy != nil {
+		t.Fatalf("got %+v", result)
+	}
+}
+
+type stoppedRun struct {
+	collected, left []string
+	stoppedBy       error
+}
+
+func keyTexts[K comparable](keys []K) []string {
+	texts := []string{}
+	for _, key := range keys {
+		texts = append(texts, fmt.Sprint(key))
+	}
+	return texts
+}
+
+func manyStop[K comparable, R any](result *CollectManyResult[K, R], err error) (stoppedRun, error) {
+	if err != nil {
+		return stoppedRun{}, err
+	}
+	return stoppedRun{keyTexts(recordIDs(result.Records)), keyTexts(result.NotCollected), result.StoppedBy}, nil
+}
+
+func searchStop[K int64 | string, R any](result *SearchAndCollectResultOf[K, R], err error) (stoppedRun, error) {
+	if err != nil {
+		return stoppedRun{}, err
+	}
+	run := stoppedRun{collected: keyTexts(recordIDs(result.Records)), left: []string{}, stoppedBy: result.StoppedBy}
+	if result.Resume != nil {
+		run.left = keyTexts(result.Resume.Pending)
+	}
+	return run, nil
+}
+
+func TestEveryCollectHelperStopsAtItsMaxCreditsAndRefusesOneBelowOne(t *testing.T) {
+	client, requests := routedClient(t, charging(`[1, 2]`, map[string]string{"1": "1", "2": "1"}))
+	ctx, unpaced := context.Background(), new(math.Inf(1))
+	companies, employees, jobs := client.CompanyMultiSource, client.EmployeeMultiSource, client.JobMultiSource
+
+	runs := map[string]func(maxCredits *int) (stoppedRun, error){
+		"company CollectManyByID": func(maxCredits *int) (stoppedRun, error) {
+			return manyStop(companies.CollectManyByID(ctx, []int64{1, 2}, &CompanyCollectManyParams{MaxCredits: maxCredits}))
+		},
+		"company CollectMany": func(maxCredits *int) (stoppedRun, error) {
+			return manyStop(companies.CollectMany(ctx, []string{"1", "2"}, &CompanyCollectManyParams{MaxCredits: maxCredits}))
+		},
+		"company SearchAndCollect": func(maxCredits *int) (stoppedRun, error) {
+			return searchStop(companies.SearchAndCollect(ctx, matchAll(), "id", 2,
+				&CompanySearchAndCollectParams{RequestsPerSecond: unpaced, MaxCredits: maxCredits}))
+		},
+		"company SearchFilterAndCollect": func(maxCredits *int) (stoppedRun, error) {
+			return searchStop(companies.SearchFilterAndCollect(ctx, MultiSourceCompanyFilters{}, "id", 2,
+				&CompanySearchAndCollectParams{RequestsPerSecond: unpaced, MaxCredits: maxCredits}))
+		},
+		"employee CollectManyByID": func(maxCredits *int) (stoppedRun, error) {
+			return manyStop(employees.CollectManyByID(ctx, []int64{1, 2},
+				&EmployeeCollectManyParams{MaxCredits: maxCredits}))
+		},
+		"employee CollectMany": func(maxCredits *int) (stoppedRun, error) {
+			return manyStop(employees.CollectMany(ctx, []string{"1", "2"},
+				&EmployeeCollectManyParams{MaxCredits: maxCredits}))
+		},
+		"employee SearchAndCollect": func(maxCredits *int) (stoppedRun, error) {
+			return searchStop(employees.SearchAndCollect(ctx, matchAll(), "id", 2,
+				&EmployeeSearchAndCollectParams{RequestsPerSecond: unpaced, MaxCredits: maxCredits}))
+		},
+		"employee SearchFilterAndCollect": func(maxCredits *int) (stoppedRun, error) {
+			return searchStop(employees.SearchFilterAndCollect(ctx, MultiSourceEmployeeFilters{}, "id", 2,
+				&EmployeeSearchAndCollectParams{RequestsPerSecond: unpaced, MaxCredits: maxCredits}))
+		},
+		"job CollectManyByID": func(maxCredits *int) (stoppedRun, error) {
+			return manyStop(jobs.CollectManyByID(ctx, []int64{1, 2}, &JobCollectManyParams{MaxCredits: maxCredits}))
+		},
+		"job SearchAndCollect": func(maxCredits *int) (stoppedRun, error) {
+			return searchStop(jobs.SearchAndCollect(ctx, matchAll(), "id", 2,
+				&JobSearchAndCollectParams{RequestsPerSecond: unpaced, MaxCredits: maxCredits}))
+		},
+	}
+	for name, run := range runs {
+		*requests = (*requests)[:0]
+
+		got, err := run(new(1))
+
+		if err != nil || !slices.Equal(got.collected, []string{"1"}) || !slices.Equal(got.left, []string{"2"}) ||
+			!errors.Is(got.stoppedBy, ErrCreditLimit) {
+			t.Fatalf("%s with MaxCredits 1 gave %+v, %v", name, got, err)
+		}
+		for _, below := range []int{0, -1} {
+			*requests = (*requests)[:0]
+
+			_, err := run(&below)
+
+			if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "MaxCredits") || len(*requests) != 0 {
+				t.Fatalf("%s with MaxCredits %d gave %v after %d requests", name, below, err, len(*requests))
+			}
+		}
 	}
 }
 
@@ -647,7 +971,7 @@ func TestEveryGroupHelperSendsItsRequestsToItsOwnGroup(t *testing.T) {
 				itself)
 		}, []string{company("/semantic_search/es_dsl?boost=0.1")}},
 		{"company CollectManyByID", func() ([]int64, error) {
-			result, err := companies.CollectManyByID(ctx, []int64{1}, &CompanyCollectParams{Fields: fields})
+			result, err := companies.CollectManyByID(ctx, []int64{1}, &CompanyCollectManyParams{Fields: fields})
 			if err != nil {
 				return nil, err
 			}
@@ -695,7 +1019,7 @@ func TestEveryGroupHelperSendsItsRequestsToItsOwnGroup(t *testing.T) {
 				itself)
 		}, []string{employee("/semantic_search/es_dsl?boost=0.1")}},
 		{"employee CollectManyByID", func() ([]int64, error) {
-			result, err := employees.CollectManyByID(ctx, []int64{1}, &EmployeeCollectParams{Fields: fields})
+			result, err := employees.CollectManyByID(ctx, []int64{1}, &EmployeeCollectManyParams{Fields: fields})
 			if err != nil {
 				return nil, err
 			}
@@ -736,7 +1060,7 @@ func TestEveryGroupHelperSendsItsRequestsToItsOwnGroup(t *testing.T) {
 				itself)
 		}, []string{job("/semantic_search/es_dsl?boost=0.1")}},
 		{"job CollectManyByID", func() ([]int64, error) {
-			result, err := jobs.CollectManyByID(ctx, []int64{1}, &JobCollectParams{Fields: fields})
+			result, err := jobs.CollectManyByID(ctx, []int64{1}, &JobCollectManyParams{Fields: fields})
 			if err != nil {
 				return nil, err
 			}

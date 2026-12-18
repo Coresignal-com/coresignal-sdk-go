@@ -8,7 +8,8 @@
 
 The official Go SDK for the
 [Coresignal API](https://docs.coresignal.com/?utm_source=sdk_readme&utm_medium=referral&utm_campaign=sdk_launch_go&utm_content=docs).
-Access multi-source company, employee, and jobs data, plus Agentic Search, without writing the plumbing yourself.
+Access multi-source company, employee, and jobs data, company and employee posts, plus Agentic Search, without
+writing the plumbing yourself.
 
 - One simple function for every API request
 - Responses as Go types, with the JSON exactly as the API sent it
@@ -20,14 +21,17 @@ Access multi-source company, employee, and jobs data, plus Agentic Search, witho
 - [Installation](#installation)
 - [Authentication](#authentication)
 - [Quick start](#quick-start)
+- [Recipes](#recipes)
 - [Datasets](#datasets)
 - [Responses](#responses)
 - [Paging](#paging)
 - [Searching and collecting](#searching-and-collecting)
 - [Agentic Search](#agentic-search)
 - [Collecting many records](#collecting-many-records)
+- [Credit limit](#credit-limit)
 - [Bulk Collect](#bulk-collect)
 - [Errors and retries](#errors-and-retries)
+- [Debug log](#debug-log)
 - [Versioning](#versioning)
 - [Support](#support)
 - [About Coresignal](#about-coresignal)
@@ -95,6 +99,30 @@ func main() {
 }
 ```
 
+## Recipes
+
+Complete programs for common tasks, in [`examples/`][examples]:
+
+- [List building][list-building]: search companies by filters, collect each match and write the list to a CSV file.
+- [CSV enrichment][csv-enrichment]: read a CSV file of company websites, add each company's data and write a new CSV
+  file.
+- [Bulk export][bulk-export]: run a Bulk Collect with an Elasticsearch DSL query and save every record as a JSON line.
+
+Each one reads the API key from `CORESIGNAL_API_KEY`. Run one from a clone of this repository with `-h` to see its
+arguments, such as `go run ./examples/listbuilding -h`.
+
+The searches are free. List building and CSV enrichment collect the Core Company Data bundle, 10 credits a company.
+CSV enrichment makes one request for each row with a website, and a website that matches no company costs nothing.
+Bulk export collects full records, 20 credits a company, and at most 100 companies unless `-limit` says otherwise.
+See [Pricing][pricing]. CSV enrichment looks each website up once, and list building with `-resume-file` carries on
+where the last run stopped instead of paying again for the companies already written.
+
+[examples]: https://github.com/Coresignal-com/coresignal-sdk-go/tree/main/examples
+[list-building]: https://github.com/Coresignal-com/coresignal-sdk-go/blob/main/examples/listbuilding/main.go
+[csv-enrichment]: https://github.com/Coresignal-com/coresignal-sdk-go/blob/main/examples/csvenrichment/main.go
+[bulk-export]: https://github.com/Coresignal-com/coresignal-sdk-go/blob/main/examples/bulkexport/main.go
+[pricing]: https://docs.coresignal.com/pricing
+
 ## Datasets
 
 Each dataset has its own group on the client, with one function per endpoint. Every function takes a
@@ -107,9 +135,18 @@ exactly as the API sent it, and its other fields hold what came with it, such as
 (see [Responses](#responses)). The helpers that send several requests, such as `IterSearchESDSL`, `CollectManyByID`
 and `SearchAndCollect`, return their own results.
 
+An Elasticsearch DSL query is the query itself, such as the `match` map in the examples below, not the whole request
+body: a query with a top-level `query` key gives an error wrapping `coresignal.ErrInvalidArgument` before any request.
+
+The API limits a query to 15,000 characters. The search functions, their iterators and `SearchAndCollect` count the
+query as compact JSON in UTF-8 bytes, so a character outside ASCII counts as two to four, and give an error wrapping
+`coresignal.ErrInvalidArgument` before any request for a longer one; `BulkCollectESDSL` does not check the length. To
+get records by ID, use `CollectManyByID`, or `BulkCollectIDs` for a long list, not a `terms` query on `id`.
+
 Every function returns an error last. The examples below leave out checking it, to stay short; check it after every
 call. Search filters are fields of a filters struct, set with `coresignal.Value`, `coresignal.Values` for a filter
-that takes a list, or `coresignal.Null` to find the records without a value; `exclude_` filters do not take `Null`.
+that takes a list, or `coresignal.Null` to find the records without a value; `exclude_` filters and the Posts
+filters do not take `Null`.
 
 ### Multi-source Company Data
 
@@ -190,6 +227,13 @@ byName, err := companies.CollectMany(ctx, []string{"example-inc", "example-labs"
 // Bulk Collect: the API prepares the records as files (see Bulk Collect)
 started, err := companies.BulkCollectIDs(ctx, []int64{12345, 12346, 12347}, nil)
 started, err = companies.BulkCollectESDSL(ctx, query, &coresignal.BulkCollectESDSLParams{Limit: new(1000)})
+
+// Bulk Collect in one call: the records, one by one (see Bulk Collect)
+for company, err := range companies.IterBulkCollectIDs(ctx, []int64{12345, 12346, 12347}, nil) {
+}
+for company, err := range companies.IterBulkCollectESDSL(ctx, query,
+	&coresignal.IterBulkCollectESDSLParams{Limit: new(1000)}) {
+}
 ```
 
 ### Multi-source Employee Data
@@ -252,6 +296,13 @@ byName, err := employees.CollectMany(ctx, []string{"jane-doe", "john-doe"}, nil)
 // Bulk Collect
 started, err := employees.BulkCollectIDs(ctx, []int64{67890, 67891}, nil)
 started, err = employees.BulkCollectESDSL(ctx, query, &coresignal.BulkCollectESDSLParams{Limit: new(1000)})
+
+// Bulk Collect in one call
+for employee, err := range employees.IterBulkCollectIDs(ctx, []int64{67890, 67891}, nil) {
+}
+for employee, err := range employees.IterBulkCollectESDSL(ctx, query,
+	&coresignal.IterBulkCollectESDSLParams{Limit: new(1000)}) {
+}
 ```
 
 ### Multi-source Jobs Data
@@ -289,6 +340,99 @@ collected, err := jobs.CollectManyByID(ctx, []int64{424242, 424243}, nil)
 // Bulk Collect
 started, err := jobs.BulkCollectIDs(ctx, []int64{424242, 424243}, nil)
 started, err = jobs.BulkCollectESDSL(ctx, query, &coresignal.BulkCollectESDSLParams{Limit: new(1000)})
+
+// Bulk Collect in one call
+for job, err := range jobs.IterBulkCollectIDs(ctx, []int64{424242, 424243}, nil) {
+}
+for job, err := range jobs.IterBulkCollectESDSL(ctx, query,
+	&coresignal.IterBulkCollectESDSLParams{Limit: new(1000)}) {
+}
+```
+
+### Company Posts
+
+Post IDs are long numbers. The searches return them as strings, and `Collect` and `CollectMany` take them as those
+strings. Collecting a post costs 1 credit; the searches are free. Posts have no preview and no Bulk Collect. The
+Posts filters do not take `coresignal.Null`: `SearchFilter` and `IterSearchFilter` give an error wrapping
+`coresignal.ErrInvalidArgument` for one before any request, so leave a filter unset to search without it.
+`SearchAndCollect` and `SearchFilterAndCollect` work as on the multi-source datasets (see
+[Searching and collecting](#searching-and-collecting)) and keep the post IDs as strings, in a
+`coresignal.PostSearchAndCollectResult` whose `Resume` is a `*coresignal.PostSearchAndCollectResume`.
+
+```go
+companyPosts := client.CompanyPost
+
+// Collect one post
+post, err := companyPosts.Collect(ctx, "7535541960690840123", nil) // by ID, as the searches return it
+post, err = companyPosts.Collect(ctx, "7535541960690840123", &coresignal.PostCollectParams{
+	Fields: []string{"id", "article_body", "date_published"},
+})
+
+// Search with an Elasticsearch DSL query
+query := map[string]any{"match": map[string]any{"article_body": "hiring"}}
+postIDs, err := companyPosts.SearchESDSL(ctx, query, &coresignal.SearchESDSLParams{Sort: []string{"id"}})
+
+// Search with filters
+filters := coresignal.PostCompanyFilters{
+	ArticleBody:      coresignal.Value("hiring"),
+	DatePublishedGte: coresignal.Value("2026-01-01"),
+}
+postIDs, err = companyPosts.SearchFilter(ctx, filters, nil)
+
+// Every search, page after page
+for postID, err := range companyPosts.IterSearchESDSL(ctx, query, nil) {
+}
+for postID, err := range companyPosts.IterSearchFilter(ctx, filters,
+	&coresignal.SearchFilterParams{Sort: new("id")}) {
+}
+
+// Collect many posts
+collected, err := companyPosts.CollectMany(ctx, postIDs.Data, nil)
+
+// Search and collect in one call
+run, err := companyPosts.SearchAndCollect(ctx, query, "id", 100, nil)
+for _, record := range run.Records {
+	fmt.Println(record.ID) // the post ID, as a string
+}
+run, err = companyPosts.SearchFilterAndCollect(ctx, filters, "last_updated", 100, nil)
+```
+
+### Employee Posts
+
+The same functions as Company Posts, with the employee posts filters.
+
+```go
+employeePosts := client.EmployeePost
+
+// Collect one post
+post, err := employeePosts.Collect(ctx, "7535547851901280123", nil)
+post, err = employeePosts.Collect(ctx, "7535547851901280123", &coresignal.PostCollectParams{
+	Fields: []string{"id", "author_name", "article_body"},
+})
+
+// Search with an Elasticsearch DSL query
+query := map[string]any{"match": map[string]any{"article_body": "product launch"}}
+postIDs, err := employeePosts.SearchESDSL(ctx, query, nil)
+
+// Search with filters
+filters := coresignal.PostEmployeeFilters{
+	CommentsBody:     coresignal.Value("congratulations"),
+	DatePublishedGte: coresignal.Value("2026-01-01"),
+}
+postIDs, err = employeePosts.SearchFilter(ctx, filters, nil)
+
+// Every search, page after page
+for postID, err := range employeePosts.IterSearchESDSL(ctx, query, nil) {
+}
+for postID, err := range employeePosts.IterSearchFilter(ctx, filters, nil) {
+}
+
+// Collect many posts
+collected, err := employeePosts.CollectMany(ctx, postIDs.Data, nil)
+
+// Search and collect in one call
+run, err := employeePosts.SearchAndCollect(ctx, query, "id", 100, nil)
+run, err = employeePosts.SearchFilterAndCollect(ctx, filters, "last_updated", 100, nil)
 ```
 
 ## Responses
@@ -305,6 +449,7 @@ A function that sends one request and returns its data, such as `CollectByID` or
 | `TotalResults`, `TotalPages` | Total number of matching results and pages. |
 | `NextPageAfter` | The cursor for the next page of a search, or `nil` on the last page. |
 | `SnapshotToken` | The token that keeps preview pages on one snapshot of the results. |
+| `CorrelationID` | The ID of this request, to give support, or `nil` when the API did not send one. |
 | `Header`, `StatusCode`, `Attempts` | All headers, the status code, and how many times the request was sent. |
 
 A header the API did not send gives `nil`. The record, preview and filter types are generated from the API's public
@@ -505,7 +650,7 @@ name. Each one is one collect request, charged like any other:
 
 ```go
 result, err := client.CompanyMultiSource.CollectManyByID(ctx, []int64{12345, 12346, 12347},
-	&coresignal.CompanyCollectParams{Fields: []string{"id", "company_name"}})
+	&coresignal.CompanyCollectManyParams{Fields: []string{"id", "company_name"}})
 if err != nil {
 	log.Fatal(err)
 }
@@ -517,6 +662,7 @@ for id, err := range result.Errors {
 	fmt.Println(id, err) // 12346 coresignal: 404 ...
 }
 fmt.Println(result.NotCollected) // the IDs not tried after the run stopped
+fmt.Println(result.StoppedBy)    // the error that stopped the run, or nil
 ```
 
 - Each record is collected once, even when its ID is given twice. With `CollectMany`, keys that send the same
@@ -524,7 +670,7 @@ fmt.Println(result.NotCollected) // the IDs not tried after the run stopped
 - A semantic search's IDs are in `Data.Results` of its response, so pass those.
 - An ID that fails does not stop the others. A `*PaymentRequiredError`, `*AuthenticationError` or `*RateLimitError`
   does, and so does a third `*ServerError` in a row or a context that is done: later IDs would fail the same way, so
-  they are listed in `NotCollected`.
+  they are listed in `NotCollected`. The error that stopped the run is in `result.StoppedBy` too.
 - The results come back when the run ends. Collect long lists in batches, for example, one search page at a time, and
   keep each batch's records before the next page:
 
@@ -548,10 +694,122 @@ for range 3 { // the first 3 pages
 }
 ```
 
+## Credit limit
+
+`CollectManyByID`, `CollectMany`, `SearchAndCollect` and `SearchFilterAndCollect` take `MaxCredits` in their params,
+the most credits the run may be charged:
+
+```go
+query := map[string]any{"match": map[string]any{"company_name": "Example"}}
+result, err := client.CompanyMultiSource.SearchAndCollect(ctx, query, "_score", 1000,
+	&coresignal.CompanySearchAndCollectParams{MaxCredits: new(500)})
+if err != nil {
+	log.Fatal(err)
+}
+
+if limit, ok := errors.AsType[*coresignal.CreditLimitError](result.StoppedBy); ok {
+	fmt.Println(limit.CreditsCharged) // the credits the run was charged
+}
+```
+
+- The run adds up the `x-credits-charged` header of its collects. Before each request, it checks whether the credits
+  charged so far plus the charge of the last collect would go over `MaxCredits`, and stops without sending it if so.
+- The first collect is always sent, since its charge is not known before. With a `MaxCredits` lower than the charge of
+  one record, the run stops after the first record.
+- A stopped run returns a `*coresignal.CreditLimitError` in `result.StoppedBy`, and `err` is nil. It matches
+  `coresignal.ErrCreditLimit` with `errors.Is`.
+  `SearchAndCollect` and `SearchFilterAndCollect` keep the IDs they did not collect in `result.Resume`, and
+  `CollectManyByID` and `CollectMany` list them in `result.NotCollected`.
+- A collect that fails without a response, such as after a read timeout, may still have been charged but is not
+  counted. `SearchAndCollect` stops there; `CollectManyByID` and `CollectMany` go on with the next ID.
+- Each run counts only its own charges: a resumed run starts again from 0.
+- Without `MaxCredits`, the run has no limit. A `MaxCredits` lower than 1 gives an error wrapping
+  `coresignal.ErrInvalidArgument` before any request.
+
 ## Bulk Collect
 
 Bulk Collect gets many records in one request: up to 10,000 records by ID, or the records an Elasticsearch DSL query
-matches. The API prepares them as files. Start a request on a dataset, wait for its files, then save them:
+matches. The API prepares them as files. `IterBulkCollectIDs` and `IterBulkCollectESDSL` do every step in one call and
+give the records one by one in a range loop: each `coresignal.BulkRecord` has the fields its type knows in `Data`,
+and the record exactly as the API sent it in `Body`, with the same fields as `CollectByID`. Leave the loop with `break`,
+not `log.Fatal`, so the temporary file is deleted:
+
+```go
+file, err := os.Create("companies.jsonl")
+if err != nil {
+	log.Fatal(err)
+}
+defer file.Close()
+var failed error
+for company, err := range client.CompanyMultiSource.IterBulkCollectESDSL(ctx, query,
+	&coresignal.IterBulkCollectESDSLParams{Limit: new(1000)}) {
+	if err == nil {
+		_, err = file.Write(append(company.Body, '\n'))
+	}
+	if err != nil {
+		failed = err
+		break
+	}
+}
+if failed != nil {
+	log.Fatal(failed)
+}
+```
+
+- They start the request, wait for its files, download each file to a temporary file, deleted after, and read the
+  records out of it, so a large export is never in memory at once.
+- `IterBulkCollectIDs` collects each ID once. More than 10,000 IDs are sent as several requests of up to 10,000, one
+  after another: the next starts only once the loop has gone through the records of the one before, so leaving the
+  loop early starts no more requests. Each request is charged when it starts.
+- A request that fails, such as one the account does not have enough credits for, ends the loop with its error after the
+  records of the requests before it; with several requests, one that matched no records is skipped. When no request
+  matched any records, the error matches `coresignal.ErrNoRecords` with `errors.Is` and wraps the API's
+  `*NotFoundError`, so `errors.As` with `*NotFoundError` still matches it, and you can tell an empty result from a
+  failure: any other 404, such as a file that is not found, is a plain `*NotFoundError`. Once a request has started,
+  its other errors name it and wrap the error, such as
+  `coresignal.ErrFilesNotReady`, so `Client.DataRequests` can still wait for it and download its files. Each range loop
+  over the sequence starts its requests again, and they are charged again.
+
+```go
+var companies []json.RawMessage
+var failed error
+for company, err := range client.CompanyMultiSource.IterBulkCollectESDSL(ctx, query,
+	&coresignal.IterBulkCollectESDSLParams{Limit: new(100)}) {
+	if err != nil {
+		failed = err
+		break
+	}
+	companies = append(companies, company.Body)
+}
+if errors.Is(failed, coresignal.ErrNoRecords) {
+	fmt.Println("The query matched no companies")
+} else if failed != nil {
+	log.Fatal(failed)
+}
+```
+
+Set `OnProgress` to see how a wait is going. It is called with a `coresignal.WaitProgress` after each check that finds
+a request's files not ready yet: the request's `RequestID`, the number of checks so far as `Polls`, and the time waited
+as `Waited`. An error it returns ends the wait. `WaitForFilesParams` takes it too:
+
+```go
+params := &coresignal.IterBulkCollectIDsParams{
+	OnProgress: func(progress coresignal.WaitProgress) error {
+		log.Printf("Request %s: not ready after %v", progress.RequestID, progress.Waited.Round(time.Second))
+		return nil
+	},
+}
+for company, err := range client.CompanyMultiSource.IterBulkCollectIDs(ctx, []int64{12345, 12346}, params) {
+	if err != nil {
+		log.Print(err)
+		break
+	}
+	fmt.Println(string(company.Body))
+}
+```
+
+To keep the files as the API sends them, run the steps yourself: start a request on a dataset, wait for its files,
+then save them:
 
 ```go
 started, err := client.CompanyMultiSource.BulkCollectESDSL(ctx, query,
@@ -625,11 +883,18 @@ and its `StatusCode`, `Body` and `Header`. Each one wraps an `*APIError`, so `er
 | `*ServerError` | 500 and above |
 | `*APIError` | Any other error status |
 
+A 401, 402, 403 or 429 error also has a `Hint` that says what to do next, such as checking the API key or getting
+more credits, and `Error()` prints it after the API's message. Any other error has an empty `Hint`.
+
+Every `*APIError` also has `CorrelationID`, the ID of the request, or `nil` when the response did not carry one.
+Include it when you contact support about the call.
+
 A `*TransportError` means no complete answer came back, for example because the connection failed or the response
 was not JSON. `errors.Is(err, context.DeadlineExceeded)` is true when a request ran out of time. An argument or setting
 the SDK cannot use, such as a missing API key in `NewClient`, gives an error wrapping `coresignal.ErrInvalidArgument`
 before any request. `coresignal.ErrFilesNotReady` and `coresignal.ErrUnexpectedResponse` mark the files of a Bulk
-Collect request that are not ready yet, and an answer Agentic Search cannot use.
+Collect request that are not ready yet, and an answer Agentic Search cannot use. `coresignal.ErrNoRecords` marks the
+404 of a Bulk Collect in one call that matched no records.
 
 ```go
 _, err := client.CompanyMultiSource.CollectByID(ctx, 12345, nil)
@@ -640,12 +905,12 @@ if _, notFound := errors.AsType[*coresignal.NotFoundError](err); notFound {
 }
 ```
 
-A request is retried automatically only when it cannot have run: a 429 or 503 response, or a failure before a
-connection was made, such as a refused connection or a connection timeout. The client waits 0.5 seconds before the
-first retry and doubles the wait each time, up to 60 seconds. When the API says how long to wait, the client waits
-that long instead; when that is more than 60 seconds, the request is not retried and the error is returned at once,
-with the wait in `RetryAfter`. Any other failure is returned at once, so your code decides whether to send the request
-again.
+A request is retried automatically only when it cannot have run: a 429 or 503 response, or a failure before a connection
+was made, such as a refused connection or a connection timeout. Before each retry the client waits a random time between
+half and all of a delay that starts at 0.5 seconds and doubles each time, up to 60 seconds, so clients that fail
+together do not all retry at once. When the API says how long to wait, the client waits exactly that long instead; when
+that is more than 60 seconds, the request is not retried and the error is returned at once, with the wait in
+`RetryAfter`. Any other failure is returned at once, so your code decides whether to send the request again.
 
 By default a request is retried up to 2 times, and each step of a request may take up to 60 seconds. Unless you pass
 `WithHTTPClient`, connecting may take up to 10 seconds. The timeout is for each step, not the whole request: give the
@@ -663,6 +928,29 @@ client never follows redirects, so the API key never goes to another host. Witho
 speaks HTTP/1.1, unless your program has replaced `http.DefaultTransport` with another kind of RoundTripper or given
 it a TLS dialer of its own.
 
+## Debug log
+
+Pass `WithLogger` a `*slog.Logger`, and the client logs one record at the `Debug` level for each attempt at a request.
+Without it, nothing is logged:
+
+```go
+logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+client, err := coresignal.NewClient(coresignal.WithLogger(logger))
+company, err := client.CompanyMultiSource.CollectByID(ctx, 12345, nil)
+// level=DEBUG msg="GET /cdapi/v2/company_multi_source/collect/12345: 429 in 84ms, attempt 1, retrying in 372ms" ...
+// level=DEBUG msg="GET /cdapi/v2/company_multi_source/collect/12345: 200 in 212ms, attempt 2" ...
+```
+
+When the attempt's answer carries a correlation ID, the message names it after the attempt number, such as
+`attempt 1, correlation ID 8f14e45fceea167a5a36dedd4bea2543`, so the ID of every attempt is in the log, not only the
+last one's.
+
+The message of a record is a readable line, and its attributes are the parts of that line: `method`, `path`, `attempt`,
+`status_code`, `correlation_id`, `duration`, `retry_in`, the wait before the next attempt, and `error`, the text of a
+failure that got no response. An attribute that does not apply is left out. The path is logged without its query string,
+also inside the text of a failure, and a collect by profile URL or shorthand name shows `<profile>` in its place, so a
+record never holds what you searched or collected by, the API key, or a request or response body.
+
 ## Versioning
 
 The SDK follows [Semantic Versioning](https://semver.org/), and each release is a tag of this repository, such as
@@ -672,9 +960,9 @@ holds the version.
 - While the version is 0.x, a release that breaks the SDK's interface raises the minor version. From 1.0.0 on, it
   raises the major version.
 - The interface is `Client`, `NewClient` and its options, the endpoint groups (`CompanyMultiSource`,
-  `EmployeeMultiSource`, `JobMultiSource`, `DataRequests` and `AgenticSearch`), their functions and parameter structs,
-  `Response`, `Filter` with `Value`, `Values` and `Null`, `CollectedRecord`, `CollectManyResult`,
-  `SearchAndCollectResult`, `SearchAndCollectResume`, `NLQueryResult`, the `AgenticSearchMode` and
+  `EmployeeMultiSource`, `JobMultiSource`, `CompanyPost`, `EmployeePost`, `DataRequests` and `AgenticSearch`), their
+  functions and parameter structs, `Response`, `Filter` with `Value`, `Values` and `Null`, `CollectedRecord`,
+  `CollectManyResult`, `SearchAndCollectResult`, `SearchAndCollectResume`, `NLQueryResult`, the `AgenticSearchMode` and
   `AgenticSearchEntity` constants, the types the SDK writes by hand, such as `SemanticSearchResult` and
   `DataRequestCreated`, and the errors.
 - What the SDK generates from the API's specification follows the API: the record, preview and filter types of each

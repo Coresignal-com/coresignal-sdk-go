@@ -117,6 +117,114 @@ func TestWaitForFilesStopsWithTheContextErrorWhileItWaits(t *testing.T) {
 	})
 }
 
+func TestWaitForFilesCallsOnProgressAfterEachCheckThatFindsNoFiles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, _ := scriptedClient(t, []func(*http.Request) (*http.Response, error){
+			status(http.StatusAccepted, nil, `{}`),
+			status(http.StatusAccepted, nil, `{}`),
+			status(http.StatusOK, nil, `{"data_request_files": ["part-1.json.gz"]}`),
+		})
+		var heard []WaitProgress
+
+		files, err := client.DataRequests.WaitForFiles(context.Background(), exampleRequestID, &WaitForFilesParams{
+			OnProgress: func(progress WaitProgress) error {
+				heard = append(heard, progress)
+				return nil
+			},
+		})
+
+		want := []WaitProgress{
+			{RequestID: exampleRequestID, Polls: 1, Waited: 0},
+			{RequestID: exampleRequestID, Polls: 2, Waited: 10 * time.Second},
+		}
+		if err != nil || !slices.Equal(files, []string{"part-1.json.gz"}) || !slices.Equal(heard, want) {
+			t.Fatalf("got %v, %v, heard %+v", files, err, heard)
+		}
+	})
+}
+
+func TestWaitForFilesDoesNotCallOnProgressWhenTheFilesAreReadyAtOnce(t *testing.T) {
+	client, _ := recordingClient(t, http.StatusOK, nil, `{"data_request_files": ["part-1.json.gz"]}`)
+	calls := 0
+
+	_, err := client.DataRequests.WaitForFiles(context.Background(), exampleRequestID, &WaitForFilesParams{
+		OnProgress: func(WaitProgress) error {
+			calls++
+			return nil
+		},
+	})
+
+	if err != nil || calls != 0 {
+		t.Fatalf("got %v after %d calls", err, calls)
+	}
+}
+
+func TestWaitForFilesCallsOnProgressAfterTheLastCheckBeforeErrFilesNotReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		preparing := status(http.StatusAccepted, nil, `{}`)
+		client, _ := scriptedClient(t, []func(*http.Request) (*http.Response, error){preparing, preparing, preparing})
+		var heard []WaitProgress
+
+		_, err := client.DataRequests.WaitForFiles(context.Background(), exampleRequestID, &WaitForFilesParams{
+			MaxWait: new(15 * time.Second),
+			OnProgress: func(progress WaitProgress) error {
+				heard = append(heard, progress)
+				return nil
+			},
+		})
+
+		want := []WaitProgress{
+			{RequestID: exampleRequestID, Polls: 1, Waited: 0},
+			{RequestID: exampleRequestID, Polls: 2, Waited: 10 * time.Second},
+			{RequestID: exampleRequestID, Polls: 3, Waited: 15 * time.Second},
+		}
+		if !errors.Is(err, ErrFilesNotReady) || !slices.Equal(heard, want) {
+			t.Fatalf("got %v, heard %+v", err, heard)
+		}
+	})
+}
+
+func TestWaitForFilesEndsWithTheErrorOnProgressReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, transport := scriptedClient(t, []func(*http.Request) (*http.Response, error){
+			status(http.StatusAccepted, nil, `{}`),
+		})
+		stop := errors.New("stop waiting")
+		start := time.Now()
+
+		_, err := client.DataRequests.WaitForFiles(context.Background(), exampleRequestID, &WaitForFilesParams{
+			OnProgress: func(WaitProgress) error { return stop },
+		})
+
+		if err != stop || len(transport.requests) != 1 || time.Since(start) != 0 {
+			t.Fatalf("got %v after %d requests and %v", err, len(transport.requests), time.Since(start))
+		}
+	})
+}
+
+func TestWaitForFilesEndsWithTheContextErrorWhenCtxIsDoneWhileOnProgressRuns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, _ := scriptedClient(t, []func(*http.Request) (*http.Response, error){
+			status(http.StatusAccepted, nil, `{}`),
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		_, err := client.DataRequests.WaitForFiles(ctx, exampleRequestID, &WaitForFilesParams{
+			MaxWait: new(time.Second),
+			OnProgress: func(WaitProgress) error {
+				cancel()
+				time.Sleep(2 * time.Second)
+				return nil
+			},
+		})
+
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrFilesNotReady) {
+			t.Fatalf("got %v, want the context's error", err)
+		}
+	})
+}
+
 func TestWaitForFilesReturnsAnErrorFromFilesAtOnce(t *testing.T) {
 	client, requests := recordingClient(t, http.StatusPaymentRequired, nil, `{"detail": "Insufficient credits"}`)
 

@@ -733,6 +733,10 @@ type MultiSourceCompanyFilters struct {
 	//
 	// Set it with Value, Values or Null.
 	SourceID Filter[string] `json:"source_id,omitzero"`
+	// 1 returns only deleted companies, 0 only companies that are not deleted. Leave it out to get both.
+	//
+	// Set it with Value[int64] or Null.
+	IsDeleted Filter[int64] `json:"is_deleted,omitzero"`
 	// Company name. Searches the name, its aliases and the legal name.
 	//
 	// Set it with Value or Values; an exclude_ filter does not accept null.
@@ -822,6 +826,7 @@ type MultiSourceCompanyResponseModel struct {
 	ExpiredDomain                                   *bool                                                 `json:"expired_domain,omitempty"`
 	IsDeleted                                       *int64                                                `json:"is_deleted,omitempty"`
 	Quality                                         *int64                                                `json:"quality,omitempty"`
+	ProcessedAt                                     *string                                               `json:"processed_at,omitempty"`
 	FacebookURL                                     []string                                              `json:"facebook_url,omitempty"`
 	TwitterURL                                      []string                                              `json:"twitter_url,omitempty"`
 	CrunchbaseURL                                   *string                                               `json:"crunchbase_url,omitempty"`

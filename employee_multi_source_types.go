@@ -323,6 +323,10 @@ type MultiSourceEmployeeFilters struct {
 	//
 	// Set it with Value or Null.
 	UpdatedAtLte Filter[string] `json:"updated_at_lte,omitzero"`
+	// 1 returns only deleted profiles, 0 only profiles that are not deleted. Leave it out to get both.
+	//
+	// Set it with Value[int64] or Null.
+	IsDeleted Filter[int64] `json:"is_deleted,omitzero"`
 	// Profile headline.
 	//
 	// Set it with Value or Values; an exclude_ filter does not accept null.
@@ -736,26 +740,29 @@ type ActivityItem struct {
 
 // EducationItem is the EducationItem schema of the Coresignal API.
 type EducationItem struct {
-	ID                     *string  `json:"id,omitempty"`
-	Degree                 *string  `json:"degree,omitempty"`
-	Description            *string  `json:"description,omitempty"`
-	InstitutionURL         *string  `json:"institution_url,omitempty"`
-	InstitutionWebsite     *string  `json:"institution_website,omitempty"`
-	InstitutionName        *string  `json:"institution_name,omitempty"`
-	InstitutionID          *int64   `json:"institution_id,omitempty"`
-	InstitutionFullAddress *string  `json:"institution_full_address,omitempty"`
-	InstitutionCountryISO2 *string  `json:"institution_country_iso2,omitempty"`
-	InstitutionCountryISO3 *string  `json:"institution_country_iso3,omitempty"`
-	InstitutionRegions     []string `json:"institution_regions,omitempty"`
-	InstitutionCity        *string  `json:"institution_city,omitempty"`
-	InstitutionState       *string  `json:"institution_state,omitempty"`
-	InstitutionStreet      *string  `json:"institution_street,omitempty"`
-	InstitutionZipcode     *string  `json:"institution_zipcode,omitempty"`
-	InstitutionLogoURL     *string  `json:"institution_logo_url,omitempty"`
-	DateFromYear           *int64   `json:"date_from_year,omitempty"`
-	DateToYear             *int64   `json:"date_to_year,omitempty"`
-	ActivitiesAndSocieties *string  `json:"activities_and_societies,omitempty"`
-	OrderInProfile         *int64   `json:"order_in_profile,omitempty"`
+	ID                       *string  `json:"id,omitempty"`
+	Degree                   *string  `json:"degree,omitempty"`
+	Description              *string  `json:"description,omitempty"`
+	InstitutionURL           *string  `json:"institution_url,omitempty"`
+	InstitutionWebsite       *string  `json:"institution_website,omitempty"`
+	InstitutionName          *string  `json:"institution_name,omitempty"`
+	InstitutionShorthandName *string  `json:"institution_shorthand_name,omitempty"`
+	InstitutionID            *int64   `json:"institution_id,omitempty"`
+	InstitutionFullAddress   *string  `json:"institution_full_address,omitempty"`
+	InstitutionCountryISO2   *string  `json:"institution_country_iso2,omitempty"`
+	InstitutionCountryISO3   *string  `json:"institution_country_iso3,omitempty"`
+	InstitutionRegions       []string `json:"institution_regions,omitempty"`
+	InstitutionCity          *string  `json:"institution_city,omitempty"`
+	InstitutionState         *string  `json:"institution_state,omitempty"`
+	InstitutionStreet        *string  `json:"institution_street,omitempty"`
+	InstitutionZipcode       *string  `json:"institution_zipcode,omitempty"`
+	InstitutionLogoURL       *string  `json:"institution_logo_url,omitempty"`
+	DateFromYear             *int64   `json:"date_from_year,omitempty"`
+	DateToYear               *int64   `json:"date_to_year,omitempty"`
+	ActivitiesAndSocieties   *string  `json:"activities_and_societies,omitempty"`
+	CreatedAt                *string  `json:"created_at,omitempty"`
+	UpdatedAt                *string  `json:"updated_at,omitempty"`
+	OrderInProfile           *int64   `json:"order_in_profile,omitempty"`
 }
 
 // ExperienceItem is the ExperienceItem schema of the Coresignal API.
@@ -766,6 +773,11 @@ type ExperienceItem struct {
 	Department                                  *string                  `json:"department,omitempty"`
 	ManagementLevel                             *string                  `json:"management_level,omitempty"`
 	Location                                    *string                  `json:"location,omitempty"`
+	City                                        *string                  `json:"city,omitempty"`
+	State                                       *string                  `json:"state,omitempty"`
+	Country                                     *string                  `json:"country,omitempty"`
+	Latitude                                    *float64                 `json:"latitude,omitempty"`
+	Longitude                                   *float64                 `json:"longitude,omitempty"`
 	Description                                 *string                  `json:"description,omitempty"`
 	DateFrom                                    *string                  `json:"date_from,omitempty"`
 	DateFromYear                                *int64                   `json:"date_from_year,omitempty"`
@@ -776,6 +788,7 @@ type ExperienceItem struct {
 	DurationMonths                              *int64                   `json:"duration_months,omitempty"`
 	CompanyID                                   *int64                   `json:"company_id,omitempty"`
 	CompanyName                                 *string                  `json:"company_name,omitempty"`
+	CompanyShorthandName                        *string                  `json:"company_shorthand_name,omitempty"`
 	CompanyType                                 *string                  `json:"company_type,omitempty"`
 	CompanyFoundedYear                          *int64                   `json:"company_founded_year,omitempty"`
 	CompanyFollowersCount                       *int64                   `json:"company_followers_count,omitempty"`
@@ -810,6 +823,8 @@ type ExperienceItem struct {
 	CompanyOfferings                            []string                 `json:"company_offerings,omitempty"`
 	CompanyIsSaas                               *int64                   `json:"company_is_saas,omitempty"`
 	CompanyBusinessModel                        []string                 `json:"company_business_model,omitempty"`
+	CreatedAt                                   *string                  `json:"created_at,omitempty"`
+	UpdatedAt                                   *string                  `json:"updated_at,omitempty"`
 	OrderInProfile                              *int64                   `json:"order_in_profile,omitempty"`
 }
 

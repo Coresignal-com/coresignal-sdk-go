@@ -109,7 +109,7 @@ func ExampleJobMultiSource() {
 		log.Fatal(err)
 	}
 	result, err := jobs.CollectManyByID(ctx, page.Data,
-		&coresignal.JobCollectParams{Fields: []string{"id", "title", "company_name"}})
+		&coresignal.JobCollectManyParams{Fields: []string{"id", "title", "company_name"}})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -123,6 +123,70 @@ func ExampleJobMultiSource() {
 	}
 	if len(result.NotCollected) > 0 {
 		fmt.Println("not tried after the run stopped:", result.NotCollected)
+	}
+}
+
+// ExampleCompanyPost searches the company posts about hiring published since the start of 2026, then collects the
+// first 10 of them. The search returns the post IDs as strings, which CollectMany takes as they are.
+func ExampleCompanyPost() {
+	ctx := context.Background()
+	client, err := coresignal.NewClient()
+	if err != nil {
+		log.Fatal(err)
+	}
+	posts := client.CompanyPost
+
+	filters := coresignal.PostCompanyFilters{
+		ArticleBody:      coresignal.Value("hiring"),
+		DatePublishedGte: coresignal.Value("2026-01-01"),
+	}
+	page, err := posts.SearchFilter(ctx, filters, &coresignal.SearchFilterParams{ItemsPerPage: new(10)})
+	if err != nil {
+		log.Fatal(err)
+	}
+	result, err := posts.CollectMany(ctx, page.Data,
+		&coresignal.PostCollectManyParams{Fields: []string{"id", "company_name", "article_body"}})
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, record := range result.Records {
+		if record.Data.CompanyName != nil && record.Data.ArticleBody != nil {
+			fmt.Println(record.ID, *record.Data.CompanyName, *record.Data.ArticleBody)
+		}
+	}
+	for postID, err := range result.Errors {
+		fmt.Println(postID, err)
+	}
+}
+
+// ExampleEmployeePost collects one employee post by its ID, then goes through the IDs of the first 100 posts an
+// Elasticsearch DSL query matches, page by page.
+func ExampleEmployeePost() {
+	ctx := context.Background()
+	client, err := coresignal.NewClient()
+	if err != nil {
+		log.Fatal(err)
+	}
+	posts := client.EmployeePost
+
+	post, err := posts.Collect(ctx, "7535547851901280123", nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if post.Data.AuthorName != nil {
+		fmt.Println(*post.Data.AuthorName)
+	}
+
+	query := map[string]any{"match": map[string]any{"article_body": "product launch"}}
+	found := 0
+	for postID, err := range posts.IterSearchESDSL(ctx, query, nil) {
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(postID)
+		if found++; found == 100 {
+			break
+		}
 	}
 }
 

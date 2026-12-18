@@ -37,6 +37,7 @@ func TestMain(m *testing.M) {
 	transport.DialContext = loopbackOnly(next)
 	transport.Proxy = nil
 	http.DefaultTransport = transport
+	jitter = func() float64 { return 1 }
 	os.Exit(m.Run())
 }
 
